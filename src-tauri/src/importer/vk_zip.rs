@@ -453,7 +453,7 @@ mod tests {
         assert_eq!(summary.attachments_indexed, 1);
         assert_eq!(summary.warnings.len(), 1);
 
-        let msgs = db.get_messages(12345, 10, 0, None).unwrap();
+        let msgs = db.get_messages(12345, 10, 0, None, None, None).unwrap();
         assert_eq!(msgs[0].body, "Привет из архива");
     }
 }

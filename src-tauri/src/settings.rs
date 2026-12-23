@@ -31,6 +31,18 @@ fn default_true() -> bool {
     true
 }
 
+fn default_auto_sync_interval() -> u32 {
+    60
+}
+
+fn default_whisper_model() -> String {
+    "base".to_string()
+}
+
+fn default_whisper_language() -> String {
+    "ru".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -46,6 +58,20 @@ pub struct AppSettings {
     pub keep_original_heic: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub auto_sync_enabled: bool,
+    #[serde(default = "default_auto_sync_interval")]
+    pub auto_sync_interval_min: u32,
+    #[serde(default)]
+    pub auto_sync_include_albums: bool,
+    #[serde(default)]
+    pub whisper_binary_path: Option<String>,
+    #[serde(default = "default_whisper_model")]
+    pub whisper_model: String,
+    #[serde(default = "default_whisper_language")]
+    pub whisper_language: String,
 }
 
 impl Default for AppSettings {
@@ -60,6 +86,13 @@ impl Default for AppSettings {
             convert_heic_to_jpg: true,
             keep_original_heic: true,
             auto_check_updates: true,
+            minimize_to_tray: false,
+            auto_sync_enabled: false,
+            auto_sync_interval_min: 60,
+            auto_sync_include_albums: false,
+            whisper_binary_path: None,
+            whisper_model: "base".to_string(),
+            whisper_language: "ru".to_string(),
         }
     }
 }
@@ -68,12 +101,26 @@ impl AppSettings {
     pub fn normalized(mut self) -> Self {
         self.download_workers = self.download_workers.clamp(1, 8);
         self.max_file_size_mb = self.max_file_size_mb.clamp(10, 4096);
+        self.auto_sync_interval_min = self.auto_sync_interval_min.clamp(5, 1440);
         if !VALID_THEMES.contains(&self.theme.as_str()) {
             self.theme = "dark".to_string();
         }
         if self.archive_root.as_os_str().is_empty() {
             self.archive_root = default_archive_root();
         }
+        if !matches!(
+            self.whisper_model.as_str(),
+            "tiny" | "base" | "small" | "medium-q5_0"
+        ) {
+            self.whisper_model = "base".to_string();
+        }
+        if !matches!(self.whisper_language.as_str(), "ru" | "auto" | "en") {
+            self.whisper_language = "ru".to_string();
+        }
+        self.whisper_binary_path = self
+            .whisper_binary_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         self
     }
 
@@ -212,6 +259,7 @@ mod tests {
             convert_heic_to_jpg: true,
             keep_original_heic: false,
             auto_check_updates: false,
+            ..AppSettings::default()
         };
         let saved = save_settings_to_path(&cfg_path, &input).unwrap();
         assert_eq!(saved.download_workers, 8);
@@ -283,6 +331,7 @@ mod tests {
                 convert_heic_to_jpg: true,
                 keep_original_heic: true,
                 auto_check_updates: true,
+                ..AppSettings::default()
             },
         )
         .unwrap();

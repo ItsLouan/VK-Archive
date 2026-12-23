@@ -2,25 +2,35 @@ use crate::auth::bridge::{AuthBridgeManager, AuthBridgeSessionDto};
 use crate::auth::{extract_token, AuthManager, AuthStatusDto};
 use crate::db::albums::{AlbumPhotoDto, ArchivedAlbumDto, DuplicatesReportDto};
 use crate::db::analytics::DialogAnalyticsDto;
-use crate::db::queries::{
-    ExportResult, MessageDto, PeerRecord, SearchHitDto, SearchQuery, VoiceFilter,
-    VoiceMessageItemDto,
+use crate::db::integrity::{
+    IntegrityRepairItem, IntegrityReportDto, IntegrityResetResult, ResolveDuplicatesRequest,
+    ResolveDuplicatesResult,
 };
+use crate::db::queries::{
+    ExportResult, MessageContextDto, MessageDto, PeerRecord, SearchHitDto, SearchQuery,
+    VoiceFilter, VoiceMessageItemDto,
+};
+use crate::db::wall::{WallPostDto, WallSourceDto};
 use crate::db::Database;
 use crate::error::{AppError, SerializedError};
 use crate::importer::vk_zip::{import_vk_archive_zip, ImportSummary};
 use crate::settings::{save_settings, AppSettings};
 use crate::sync::engine::{
-    StartAlbumSyncRequest, StartSyncRequest, SyncEngine, SyncProgressEvent,
+    StartAlbumSyncRequest, StartSyncRequest, StartWallSyncRequest, SyncEngine, SyncProgressEvent,
 };
+use crate::sync::scheduler::{AutoSyncScheduler, AutoSyncStatusDto};
 use crate::updater::{
     check_for_updates, detect_install_kind, download_and_verify_update,
     validate_downloaded_update_path, DownloadedUpdateDto, UpdateInfoDto,
 };
 use crate::vk::client::VkApiClient;
 use crate::vk::types::{ConversationsPage, VkAlbumsListResponse};
+use crate::whisper::{
+    WhisperManager, WhisperModelInfo, WhisperStatusDto, WhisperTranscribeRequest,
+};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
@@ -32,6 +42,10 @@ pub struct AppState {
     pub bridge: AuthBridgeManager,
     pub vk: VkApiClient,
     pub sync: SyncEngine,
+    pub scheduler: AutoSyncScheduler,
+    pub whisper: WhisperManager,
+    pub tray_available: Arc<AtomicBool>,
+    pub quitting: Arc<AtomicBool>,
 }
 
 fn db_snapshot(state: &State<'_, AppState>) -> Result<Database, SerializedError> {
@@ -151,7 +165,66 @@ pub async fn settings_update(
     if let Ok(mut guard) = state.settings.write() {
         *guard = saved.clone();
     }
+    state.scheduler.notify_settings_changed();
     Ok(saved)
+}
+
+#[tauri::command]
+pub async fn autosync_get_status(
+    state: State<'_, AppState>,
+) -> Result<AutoSyncStatusDto, SerializedError> {
+    Ok(state.scheduler.status().await)
+}
+
+#[tauri::command]
+pub async fn autosync_trigger_now(
+    state: State<'_, AppState>,
+) -> Result<AutoSyncStatusDto, SerializedError> {
+    state.scheduler.trigger_now();
+    Ok(state.scheduler.status().await)
+}
+
+#[tauri::command]
+pub async fn whisper_get_status(
+    state: State<'_, AppState>,
+) -> Result<WhisperStatusDto, SerializedError> {
+    let settings = settings_snapshot(&state)?;
+    Ok(state.whisper.status(&settings).await)
+}
+
+#[tauri::command]
+pub async fn whisper_download_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<WhisperModelInfo, SerializedError> {
+    let settings = settings_snapshot(&state)?;
+    state
+        .whisper
+        .download_model(&app, &settings, &model_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn whisper_transcribe_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: WhisperTranscribeRequest,
+) -> Result<(), SerializedError> {
+    let db = db_snapshot(&state)?;
+    let settings = settings_snapshot(&state)?;
+    state
+        .whisper
+        .start_transcribe(app, db, settings, req)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn whisper_transcribe_stop(state: State<'_, AppState>) -> Result<(), SerializedError> {
+    state.whisper.stop().await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -270,7 +343,132 @@ pub async fn archive_find_duplicates(
     limit: Option<i64>,
 ) -> Result<DuplicatesReportDto, SerializedError> {
     let db = db_snapshot(&state)?;
-    db.find_sha256_duplicates(limit.unwrap_or(200))
+    let settings = settings_snapshot(&state)?;
+    let root = settings.archive_root;
+    let lim = limit.unwrap_or(200);
+    tokio::task::spawn_blocking(move || db.find_sha256_duplicates(Some(&root), lim))
+        .await
+        .map_err(|e| AppError::Other(e.to_string()))?
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn archive_resolve_duplicates(
+    state: State<'_, AppState>,
+    req: ResolveDuplicatesRequest,
+) -> Result<ResolveDuplicatesResult, SerializedError> {
+    let sync_state = state.sync.status().await.state;
+    if matches!(sync_state.as_str(), "running" | "paused" | "stopping") {
+        return Err(AppError::Other(
+            "Дождитесь завершения активной загрузки перед обработкой дубликатов".into(),
+        )
+        .into());
+    }
+    let db = db_snapshot(&state)?;
+    let settings = settings_snapshot(&state)?;
+    let root = settings.archive_root;
+    tokio::task::spawn_blocking(move || db.resolve_duplicates(&root, &req))
+        .await
+        .map_err(|e| AppError::Other(e.to_string()))?
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn archive_verify_integrity(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    verify_hashes: bool,
+) -> Result<IntegrityReportDto, SerializedError> {
+    let db = db_snapshot(&state)?;
+    let settings = settings_snapshot(&state)?;
+    let root = settings.archive_root;
+    tokio::task::spawn_blocking(move || db.verify_archive_integrity(&root, verify_hashes, Some(&app)))
+        .await
+        .map_err(|e| AppError::Other(e.to_string()))?
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn archive_reset_integrity_items(
+    state: State<'_, AppState>,
+    items: Vec<IntegrityRepairItem>,
+) -> Result<IntegrityResetResult, SerializedError> {
+    let db = db_snapshot(&state)?;
+    db.reset_integrity_items(&items).map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn sync_repair_missing(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    items: Vec<IntegrityRepairItem>,
+) -> Result<(), SerializedError> {
+    let db = db_snapshot(&state)?;
+    let settings = settings_snapshot(&state)?;
+    state
+        .sync
+        .start_repair_missing(app, db, settings, items)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn sync_wall_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: StartWallSyncRequest,
+) -> Result<(), SerializedError> {
+    let db = db_snapshot(&state)?;
+    let settings = settings_snapshot(&state)?;
+    state
+        .sync
+        .start_wall(app, state.auth.clone(), state.vk.clone(), db, settings, req)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn archive_list_wall_sources(
+    state: State<'_, AppState>,
+) -> Result<Vec<WallSourceDto>, SerializedError> {
+    let db = db_snapshot(&state)?;
+    db.list_wall_sources().map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn archive_get_wall_posts(
+    state: State<'_, AppState>,
+    source_kind: String,
+    owner_id: Option<i64>,
+    query: Option<String>,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<WallPostDto>, SerializedError> {
+    let db = db_snapshot(&state)?;
+    db.get_wall_posts(&source_kind, owner_id, query.as_deref(), limit, offset)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn archive_export_wall(
+    state: State<'_, AppState>,
+    source_kind: String,
+    owner_id: Option<i64>,
+    format: String,
+) -> Result<ExportResult, SerializedError> {
+    let db = db_snapshot(&state)?;
+    let settings = settings_snapshot(&state)?;
+    let ext = if format == "html" { "html" } else { "json" };
+    let scope = if source_kind == "fave" {
+        "fave".to_string()
+    } else {
+        format!("wall_{}", owner_id.unwrap_or(0))
+    };
+    let dest = settings
+        .archive_root
+        .join("exports")
+        .join(format!("{scope}.{ext}"));
+    db.export_wall(&source_kind, owner_id, &format, &dest)
         .map_err(Into::into)
 }
 
@@ -336,10 +534,37 @@ pub async fn archive_get_messages(
     limit: i64,
     offset: i64,
     att_type_filter: Option<String>,
+    date_from: Option<i64>,
+    date_to: Option<i64>,
 ) -> Result<Vec<MessageDto>, SerializedError> {
     let db = db_snapshot(&state)?;
-    db.get_messages(peer_id, limit, offset, att_type_filter.as_deref())
-        .map_err(Into::into)
+    db.get_messages(
+        peer_id,
+        limit,
+        offset,
+        att_type_filter.as_deref(),
+        date_from,
+        date_to,
+    )
+    .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn archive_get_message_context(
+    state: State<'_, AppState>,
+    peer_id: i64,
+    message_id: i64,
+    before: Option<i64>,
+    after: Option<i64>,
+) -> Result<MessageContextDto, SerializedError> {
+    let db = db_snapshot(&state)?;
+    db.get_message_context(
+        peer_id,
+        message_id,
+        before.unwrap_or(40),
+        after.unwrap_or(40),
+    )
+    .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -437,6 +662,7 @@ pub(crate) fn is_allowed_external_url(raw: &str) -> bool {
             | "https://github.com/ItsLouan/VK-Dialog-Photo-Archiver/releases"
             | "https://github.com/ItsLouan/VK-Dialog-Photo-Archiver/releases/latest"
             | "https://github.com/ItsLouan/VK-Dialog-Photo-Archiver/blob/main/LICENSE"
+            | "https://github.com/ggml-org/whisper.cpp/releases"
             | "https://pay.cloudtips.ru/p/191a048d"
     )
 }

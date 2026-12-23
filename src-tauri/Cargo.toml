@@ -1,6 +1,6 @@
 [package]
 name = "vk-archive"
-version = "3.0.2"
+version = "3.2.0"
 description = "Local archiver, offline viewer, and photo album downloader for VK"
 authors = ["ItsLouan"]
 edition = "2021"
@@ -13,7 +13,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tokio = { version = "1", features = ["full"] }
@@ -40,9 +40,10 @@ tracing-subscriber = "0.3"
 urlencoding = "2"
 heic-rs = "0.1.5"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
-
-[dev-dependencies]
+same-file = "1"
+walkdir = "2"
 tempfile = "3"
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "pcm", "wav", "ogg", "vorbis"] }
 
 [profile.release]
 strip = true

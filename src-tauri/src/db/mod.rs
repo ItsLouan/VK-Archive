@@ -1,8 +1,11 @@
 pub mod albums;
 pub mod analytics;
+pub mod integrity;
 pub mod queries;
+pub mod wall;
 
 use crate::error::AppError;
+use rusqlite::functions::FunctionFlags;
 use rusqlite::Connection;
 use std::collections::HashSet;
 use std::path::Path;
@@ -21,6 +24,7 @@ impl Database {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
+        register_custom_functions(&conn)?;
         conn.execute_batch(SCHEMA_SQL)?;
         migrate_schema(&conn)?;
         Ok(Self {
@@ -30,6 +34,7 @@ impl Database {
 
     pub fn open_in_memory() -> Result<Self, AppError> {
         let conn = Connection::open_in_memory()?;
+        register_custom_functions(&conn)?;
         conn.execute_batch(SCHEMA_SQL)?;
         migrate_schema(&conn)?;
         Ok(Self {
@@ -47,6 +52,19 @@ impl Database {
             .map_err(|_| AppError::Database("Database mutex poisoned".into()))?;
         f(&mut guard)
     }
+}
+
+fn register_custom_functions(conn: &Connection) -> Result<(), AppError> {
+    conn.create_scalar_function(
+        "unicode_lower",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let val = ctx.get::<Option<String>>(0)?;
+            Ok(val.map(|s| s.to_lowercase()))
+        },
+    )?;
+    Ok(())
 }
 
 fn migrate_schema(conn: &Connection) -> Result<(), AppError> {

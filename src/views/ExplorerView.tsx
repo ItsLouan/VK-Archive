@@ -1,6 +1,15 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Download, FileText, FolderOpen, Search, X } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Calendar,
+  Download,
+  FileText,
+  FolderOpen,
+  Search,
+  X,
+} from "lucide-react";
 import { api } from "../api/tauri";
 import { VoicePlayer } from "../components/VoicePlayer";
 import type {
@@ -24,10 +33,17 @@ export const ExplorerView: React.FC = () => {
   const [selectedPeer, setSelectedPeer] = useState<number | null>(null);
   const [messages, setMessages] = useState<MessageDto[]>([]);
   const [attFilter, setAttFilter] = useState<string>("all");
+  const [dateFromStr, setDateFromStr] = useState<string>("");
+  const [dateToStr, setDateToStr] = useState<string>("");
 
   const [searchText, setSearchText] = useState("");
   const [searchScope, setSearchScope] = useState<"all" | "message" | "transcript">("all");
+  const [searchAllPeers, setSearchAllPeers] = useState(false);
   const [searchHits, setSearchHits] = useState<SearchHitDto[] | null>(null);
+  const [savedSearchHits, setSavedSearchHits] = useState<SearchHitDto[] | null>(null);
+
+  const [contextMode, setContextMode] = useState(false);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<number | null>(null);
 
   const [lightboxAtt, setLightboxAtt] = useState<AttachmentDto | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -36,6 +52,24 @@ export const ExplorerView: React.FC = () => {
   const [hasMore, setHasMore] = useState(false);
 
   const listParentRef = useRef<HTMLDivElement | null>(null);
+  const skipNextFeedReloadRef = useRef(false);
+
+  const dateRange = useMemo(() => {
+    const parseStart = (s: string): number | null => {
+      if (!s) return null;
+      const ms = new Date(`${s}T00:00:00`).getTime();
+      return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+    };
+    const parseEnd = (s: string): number | null => {
+      if (!s) return null;
+      const ms = new Date(`${s}T23:59:59`).getTime();
+      return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+    };
+    return {
+      dateFrom: parseStart(dateFromStr),
+      dateTo: parseEnd(dateToStr),
+    };
+  }, [dateFromStr, dateToStr]);
 
   useEffect(() => {
     let cancelled = false;
@@ -56,14 +90,22 @@ export const ExplorerView: React.FC = () => {
 
   useEffect(() => {
     if (selectedPeer === null) return;
+    if (skipNextFeedReloadRef.current) {
+      skipNextFeedReloadRef.current = false;
+      return;
+    }
     let cancelled = false;
     setLoading(true);
+    setContextMode(false);
+    setHighlightedMessageId(null);
     api
       .archiveGetMessages(
         selectedPeer,
         500,
         0,
-        attFilter === "all" ? null : attFilter
+        attFilter === "all" ? null : attFilter,
+        dateRange.dateFrom,
+        dateRange.dateTo
       )
       .then((rows) => {
         if (cancelled) return;
@@ -79,7 +121,7 @@ export const ExplorerView: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [selectedPeer, attFilter]);
+  }, [selectedPeer, attFilter, dateRange.dateFrom, dateRange.dateTo]);
 
   useEffect(() => {
     if (!lightboxAtt) return;
@@ -91,14 +133,16 @@ export const ExplorerView: React.FC = () => {
   }, [lightboxAtt]);
 
   const handleLoadMoreMessages = async () => {
-    if (selectedPeer === null || loadingMore || !hasMore) return;
+    if (selectedPeer === null || loadingMore || !hasMore || contextMode) return;
     setLoadingMore(true);
     try {
       const older = await api.archiveGetMessages(
         selectedPeer,
         500,
         messages.length,
-        attFilter === "all" ? null : attFilter
+        attFilter === "all" ? null : attFilter,
+        dateRange.dateFrom,
+        dateRange.dateTo
       );
       setMessages((prev) => {
         const seen = new Set(prev.map((m) => m.id));
@@ -122,17 +166,82 @@ export const ExplorerView: React.FC = () => {
     try {
       const hits = await api.archiveSearchFts({
         query: q,
-        peerId: selectedPeer,
+        peerId: searchAllPeers ? null : selectedPeer,
+        dateFrom: dateRange.dateFrom,
+        dateTo: dateRange.dateTo,
         sourceKind: searchScope,
         attType: attFilter,
         limit: 200,
       });
       setSearchHits(hits);
+      setSavedSearchHits(hits);
     } catch (e) {
       setNotice(formatError(e));
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleJumpToHit = async (hit: SearchHitDto) => {
+    setLoading(true);
+    setNotice(null);
+    try {
+      const ctx = await api.archiveGetMessageContext(hit.peerId, hit.messageId, 40, 40);
+      if (selectedPeer !== hit.peerId) {
+        skipNextFeedReloadRef.current = true;
+        setSelectedPeer(hit.peerId);
+      }
+      setSearchHits(null);
+      setContextMode(true);
+      setHighlightedMessageId(ctx.targetMessageId);
+      setMessages(ctx.messages);
+      setHasMore(false);
+      const targetIdx = ctx.messages.findIndex((m) => m.id === ctx.targetMessageId);
+      if (targetIdx >= 0) {
+        requestAnimationFrame(() => {
+          rowVirtualizer.scrollToIndex(targetIdx, { align: "center" });
+        });
+      }
+    } catch (e) {
+      setNotice(formatError(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleExitContext = async () => {
+    if (selectedPeer === null) return;
+    setContextMode(false);
+    setHighlightedMessageId(null);
+    setLoading(true);
+    try {
+      const rows = await api.archiveGetMessages(
+        selectedPeer,
+        500,
+        0,
+        attFilter === "all" ? null : attFilter,
+        dateRange.dateFrom,
+        dateRange.dateTo
+      );
+      setMessages(rows);
+      setHasMore(rows.length >= 500);
+    } catch (e) {
+      setNotice(formatError(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const applyQuickDatePreset = (days: number) => {
+    const end = new Date();
+    const start = new Date();
+    start.setDate(start.getDate() - days);
+    const fmt = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+        d.getDate()
+      ).padStart(2, "0")}`;
+    setDateFromStr(fmt(start));
+    setDateToStr(fmt(end));
   };
 
   const handleExport = async (format: "json" | "html") => {
@@ -208,6 +317,15 @@ export const ExplorerView: React.FC = () => {
           <option value="audio">Аудио</option>
         </select>
 
+        <label className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)] cursor-pointer">
+          <input
+            type="checkbox"
+            checked={searchAllPeers}
+            onChange={(e) => setSearchAllPeers(e.target.checked)}
+          />
+          <span>Все чаты</span>
+        </label>
+
         <button type="button" onClick={handleSearch} className="mono-btn-primary text-xs px-3 py-1.5">
           Найти
         </button>
@@ -231,6 +349,54 @@ export const ExplorerView: React.FC = () => {
               <span>JSON</span>
             </button>
           </div>
+        )}
+      </div>
+
+      {/* Date Range Filter Row */}
+      <div className="px-5 py-2 border-b border-[var(--border)] bg-[var(--bg)] flex items-center gap-2 flex-wrap text-xs">
+        <Calendar className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+        <span className="text-[var(--text-muted)]">Период:</span>
+        <input
+          type="date"
+          value={dateFromStr}
+          onChange={(e) => setDateFromStr(e.target.value)}
+          aria-label="Дата начала"
+          className="mono-input px-2 py-1 text-[11px] font-mono-num"
+        />
+        <span className="text-[var(--text-muted)]">—</span>
+        <input
+          type="date"
+          value={dateToStr}
+          onChange={(e) => setDateToStr(e.target.value)}
+          aria-label="Дата окончания"
+          className="mono-input px-2 py-1 text-[11px] font-mono-num"
+        />
+        <button
+          type="button"
+          onClick={() => applyQuickDatePreset(30)}
+          className="mono-btn-secondary px-2 py-1 text-[11px]"
+        >
+          30 дн.
+        </button>
+        <button
+          type="button"
+          onClick={() => applyQuickDatePreset(365)}
+          className="mono-btn-secondary px-2 py-1 text-[11px]"
+        >
+          Год
+        </button>
+        {(dateFromStr || dateToStr) && (
+          <button
+            type="button"
+            onClick={() => {
+              setDateFromStr("");
+              setDateToStr("");
+            }}
+            className="mono-btn-secondary px-2 py-1 text-[11px] flex items-center gap-1"
+          >
+            <X className="w-3 h-3" />
+            <span>Сбросить даты</span>
+          </button>
         )}
       </div>
 
@@ -299,6 +465,33 @@ export const ExplorerView: React.FC = () => {
             </div>
           )}
 
+          {contextMode && searchHits === null && (
+            <div className="px-5 py-2 border-b border-[var(--border)] bg-[var(--elevated)] flex items-center justify-between gap-2 flex-wrap text-xs">
+              <span className="text-[var(--text-secondary)]">
+                Фрагмент переписки вокруг найденного сообщения
+              </span>
+              <div className="flex items-center gap-2">
+                {savedSearchHits && savedSearchHits.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchHits(savedSearchHits)}
+                    className="mono-btn-secondary px-2.5 py-1 text-[11px] flex items-center gap-1"
+                  >
+                    <ArrowLeft className="w-3 h-3" />
+                    <span>К результатам поиска</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleExitContext}
+                  className="mono-btn-primary px-2.5 py-1 text-[11px]"
+                >
+                  К последним сообщениям
+                </button>
+              </div>
+            </div>
+          )}
+
           {searchHits !== null ? (
             <div className="flex-1 overflow-y-auto p-5 space-y-2.5">
               <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
@@ -312,13 +505,17 @@ export const ExplorerView: React.FC = () => {
                 </button>
               </div>
               {searchHits.map((h, i) => (
-                <div key={`${h.messageId}-${h.sourceKind}-${i}`} className="mono-card p-3.5 space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                <div
+                  key={`${h.messageId}-${h.sourceKind}-${i}`}
+                  onClick={() => handleJumpToHit(h)}
+                  className="mono-card p-3.5 space-y-1.5 cursor-pointer hover:border-[var(--accent)] transition-colors"
+                >
+                  <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] gap-2">
                     <span>
                       <strong className="text-[var(--text-primary)]">{h.senderName}</strong> ·{" "}
                       {h.peerTitle}
                     </span>
-                    <span className="font-mono-num">
+                    <span className="font-mono-num shrink-0">
                       {h.sourceKind === "transcript" ? "[Расшифровка ГС] " : ""}
                       {formatTimestamp(h.date)}
                     </span>
@@ -337,6 +534,19 @@ export const ExplorerView: React.FC = () => {
                       )
                     )}
                   </p>
+                  <div className="pt-1 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleJumpToHit(h);
+                      }}
+                      className="mono-btn-secondary px-2 py-0.5 text-[11px] flex items-center gap-1"
+                    >
+                      <span>Перейти в контекст</span>
+                      <ArrowRight className="w-3 h-3" />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -368,13 +578,24 @@ export const ExplorerView: React.FC = () => {
                       }}
                       className="pb-2.5"
                     >
-                      <div className="mono-card p-3.5 space-y-2">
+                      <div
+                        className={`mono-card p-3.5 space-y-2 ${
+                          highlightedMessageId === m.id
+                            ? "border-[var(--accent)] ring-1 ring-[var(--accent)]"
+                            : ""
+                        }`}
+                      >
                         <div className="flex items-center justify-between text-[11px]">
-                          <span className="font-semibold">
-                            {m.senderName}
+                          <span className="font-semibold flex items-center gap-1.5">
+                            <span>{m.senderName}</span>
                             {m.isOutgoing && (
-                              <span className="ml-1.5 text-[10px] text-[var(--text-muted)] font-normal">
+                              <span className="text-[10px] text-[var(--text-muted)] font-normal">
                                 Вы
+                              </span>
+                            )}
+                            {highlightedMessageId === m.id && (
+                              <span className="px-1.5 py-0.5 text-[10px] rounded bg-[var(--accent)] text-[var(--accent-fg)] font-normal">
+                                Найдено
                               </span>
                             )}
                           </span>

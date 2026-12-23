@@ -3,6 +3,7 @@ import {
   ArrowUpCircle,
   AudioLines,
   BarChart3,
+  Bookmark,
   DownloadCloud,
   FileArchive,
   FolderSearch,
@@ -26,6 +27,7 @@ interface LayoutProps {
 const NAV_ITEMS: { id: AppView; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: "sync", label: "Загрузка", icon: DownloadCloud },
   { id: "albums", label: "Альбомы", icon: Images },
+  { id: "wall", label: "Стена и закладки", icon: Bookmark },
   { id: "explorer", label: "Чаты", icon: FolderSearch },
   { id: "voice", label: "Голосовые", icon: AudioLines },
   { id: "analytics", label: "Статистика", icon: BarChart3 },
@@ -78,8 +80,10 @@ export const Layout: React.FC<LayoutProps> = ({
                     <Icon className="w-4 h-4 shrink-0" />
                     <span>{item.label}</span>
                   </span>
-                  {((item.id === "sync" && syncMode !== "albums") ||
-                    (item.id === "albums" && syncMode === "albums")) &&
+                  {((item.id === "sync" && syncMode === "dialogs") ||
+                    (item.id === "albums" && syncMode === "albums") ||
+                    (item.id === "wall" && (syncMode === "wall" || syncMode === "fave")) ||
+                    (item.id === "settings" && syncMode === "repair")) &&
                     (syncState === "running" || syncState === "paused") && (
                       <span
                         className={`w-1.5 h-1.5 rounded-full ${

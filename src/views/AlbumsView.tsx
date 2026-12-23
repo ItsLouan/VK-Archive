@@ -9,11 +9,13 @@ import {
   FolderOpen,
   Image as ImageIcon,
   Layers,
+  Link2,
   Pause,
   Play,
   RefreshCw,
   Search,
   Square,
+  Trash2,
   X,
 } from "lucide-react";
 import { api } from "../api/tauri";
@@ -83,6 +85,12 @@ export const AlbumsView: React.FC<AlbumsViewProps> = ({
   // Duplicates state
   const [duplicates, setDuplicates] = useState<DuplicatesReportDto | null>(null);
   const [loadingDuplicates, setLoadingDuplicates] = useState(false);
+  const [keepByHash, setKeepByHash] = useState<Record<string, string>>({});
+  const [resolvingDup, setResolvingDup] = useState(false);
+  const [dupStatusMsg, setDupStatusMsg] = useState<string | null>(null);
+  const [pendingBulkConfirm, setPendingBulkConfirm] = useState<
+    "delete" | "hardlink" | null
+  >(null);
 
   const isRunning =
     progress.state === "running" ||
@@ -242,6 +250,70 @@ export const AlbumsView: React.FC<AlbumsViewProps> = ({
       setSelectedIds(new Set());
     } else {
       setSelectedIds(new Set(remoteAlbums.map((a) => a.albumId)));
+    }
+  };
+
+  const getKeepPath = (sha256: string, fallback: string) =>
+    keepByHash[sha256] ?? fallback;
+
+  const handleResolveGroup = async (
+    sha256: string,
+    keepLocalPath: string,
+    targetLocalPaths: string[],
+    mode: "delete" | "hardlink"
+  ) => {
+    setResolvingDup(true);
+    setDupStatusMsg(null);
+    setErrorMsg(null);
+    try {
+      const res = await api.archiveResolveDuplicates({
+        mode,
+        actions: [{ sha256, keepLocalPath, targetLocalPaths }],
+      });
+      const verb = mode === "delete" ? "Удалено копий" : "Заменено на hardlink";
+      const errNote =
+        res.errors.length > 0 ? ` · Предупреждений: ${res.errors.length} (${res.errors[0]})` : "";
+      setDupStatusMsg(
+        `${verb}: ${res.filesAffected}, освобождено ${formatBytes(res.bytesReclaimed)}.${errNote}`
+      );
+      await loadDuplicates();
+    } catch (e) {
+      setErrorMsg(formatError(e));
+    } finally {
+      setResolvingDup(false);
+    }
+  };
+
+  const handleResolveAll = async (mode: "delete" | "hardlink") => {
+    if (!duplicates || duplicates.groups.length === 0) return;
+    setPendingBulkConfirm(null);
+    setResolvingDup(true);
+    setDupStatusMsg(null);
+    setErrorMsg(null);
+    try {
+      const actions = duplicates.groups
+        .map((grp) => {
+          const keepLocalPath = getKeepPath(grp.sha256, grp.items[0].localPath);
+          const targetLocalPaths = grp.items
+            .map((i) => i.localPath)
+            .filter((p) => p !== keepLocalPath);
+          return { sha256: grp.sha256, keepLocalPath, targetLocalPaths };
+        })
+        .filter((a) => a.targetLocalPaths.length > 0);
+      const res = await api.archiveResolveDuplicates({ mode, actions });
+      const verb = mode === "delete" ? "Удалено копий" : "Заменено на hardlink";
+      const errNote =
+        res.errors.length > 0 ? ` · Ошибок: ${res.errors.length} (${res.errors[0]})` : "";
+      setDupStatusMsg(
+        `${verb}: ${res.filesAffected} (групп: ${res.processedGroups}), освобождено ${formatBytes(
+          res.bytesReclaimed
+        )}.${errNote}`
+      );
+      await loadDuplicates();
+    } catch (e) {
+      setErrorMsg(formatError(e));
+    } finally {
+      setResolvingDup(false);
     }
   };
 
@@ -763,24 +835,101 @@ export const AlbumsView: React.FC<AlbumsViewProps> = ({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={loadDuplicates}
-              disabled={loadingDuplicates}
-              className="mono-btn-secondary px-3 py-1.5 text-xs flex items-center gap-1.5"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${loadingDuplicates ? "animate-spin" : ""}`}
-              />
-              <span>{loadingDuplicates ? "Проверка..." : "Пересчитать по SHA-256"}</span>
-            </button>
+            <div className="flex items-center gap-2 flex-wrap">
+              {duplicates && duplicates.groups.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    disabled={resolvingDup || loadingDuplicates}
+                    onClick={() => setPendingBulkConfirm("hardlink")}
+                    className="mono-btn-secondary px-3 py-1.5 text-xs flex items-center gap-1.5"
+                    title="Заменить лишние копии на жёсткие ссылки — пути папок сохранятся, место освободится"
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    <span>Hardlink для всех</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resolvingDup || loadingDuplicates}
+                    onClick={() => setPendingBulkConfirm("delete")}
+                    className="mono-btn-primary px-3 py-1.5 text-xs flex items-center gap-1.5"
+                    title="Удалить лишние файлы с диска и перенаправить ссылки в archive.db на выбранный оригинал"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Удалить лишние копии</span>
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={loadDuplicates}
+                disabled={loadingDuplicates || resolvingDup}
+                className="mono-btn-secondary px-3 py-1.5 text-xs flex items-center gap-1.5"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${loadingDuplicates ? "animate-spin" : ""}`}
+                />
+                <span>{loadingDuplicates ? "Проверка..." : "Пересчитать по SHA-256"}</span>
+              </button>
+            </div>
           </div>
+
+          {pendingBulkConfirm && duplicates && (() => {
+            const loadedCopies = duplicates.groups.reduce(
+              (acc, g) => acc + Math.max(0, g.items.length - 1),
+              0
+            );
+            const loadedBytes = duplicates.groups.reduce(
+              (acc, g) => acc + g.wastedBytes,
+              0
+            );
+            return (
+            <div className="mono-elevated p-4 space-y-2.5 text-xs border border-[var(--border-strong)]">
+              <div className="font-semibold">
+                {pendingBulkConfirm === "delete"
+                  ? `Удалить лишние копии (${loadedCopies} файлов, ${formatBytes(loadedBytes)})?`
+                  : `Заменить лишние копии на жёсткие ссылки (${loadedCopies} файлов)?`}
+              </div>
+              {duplicates.totalGroups > duplicates.groups.length && (
+                <div className="text-[11px] text-[var(--text-muted)]">
+                  Будут обработаны первые {duplicates.groups.length} из {duplicates.totalGroups} групп — затем нажмите «Пересчитать» для остальных.
+                </div>
+              )}
+              <p className="m-0 text-[var(--text-secondary)]">
+                {pendingBulkConfirm === "delete"
+                  ? "В каждой группе останется выбранный оригинал. Все ссылки в чатах, альбомах и стене будут автоматически перенаправлены на него в archive.db — просмотр в приложении не пострадает."
+                  : "Файлы останутся доступны по прежним путям, но будут указывать на один физический блок на диске (работает в NTFS / APFS / ext4). Перед заменой сверяется SHA-256."}
+              </p>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={resolvingDup}
+                  onClick={() => handleResolveAll(pendingBulkConfirm)}
+                  className="mono-btn-primary px-3 py-1.5 text-xs"
+                >
+                  {resolvingDup ? "Выполняется..." : "Подтвердить"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingBulkConfirm(null)}
+                  className="mono-btn-secondary px-3 py-1.5 text-xs"
+                >
+                  Отмена
+                </button>
+              </div>
+            </div>
+            );
+          })()}
+
+          {dupStatusMsg && (
+            <div className="mono-elevated px-3.5 py-2.5 text-xs">{dupStatusMsg}</div>
+          )}
 
           {!duplicates || duplicates.groups.length === 0 ? (
             <div className="mono-card p-8 text-center text-xs text-[var(--text-muted)] flex flex-col items-center gap-2">
               <CopyCheck className="w-5 h-5" />
               <span>
-                Дубликатов среди скачанных вложений чатов и фотоальбомов не обнаружено.
+                Дубликатов среди скачанных вложений чатов, фотоальбомов и стены не обнаружено.
               </span>
             </div>
           ) : (
@@ -790,6 +939,10 @@ export const AlbumsView: React.FC<AlbumsViewProps> = ({
                   /\.(jpg|jpeg|png|webp|gif)$/i.test(i.localPath)
                 )?.localPath;
                 const previewSrc = archiveMediaUrl(previewPath);
+                const keepPath = getKeepPath(grp.sha256, grp.items[0].localPath);
+                const targets = grp.items
+                  .map((i) => i.localPath)
+                  .filter((p) => p !== keepPath);
                 return (
                   <div key={grp.sha256} className="mono-card p-4 space-y-2.5">
                     <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -811,45 +964,102 @@ export const AlbumsView: React.FC<AlbumsViewProps> = ({
                           </div>
                         </div>
                       </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={resolvingDup || targets.length === 0}
+                          onClick={() =>
+                            handleResolveGroup(grp.sha256, keepPath, targets, "hardlink")
+                          }
+                          className="mono-btn-secondary px-2.5 py-1 text-[11px] flex items-center gap-1"
+                        >
+                          <Link2 className="w-3 h-3" />
+                          <span>Hardlink</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={resolvingDup || targets.length === 0}
+                          onClick={() =>
+                            handleResolveGroup(grp.sha256, keepPath, targets, "delete")
+                          }
+                          className="mono-btn-secondary px-2.5 py-1 text-[11px] flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Удалить лишние ({targets.length})</span>
+                        </button>
+                      </div>
                     </div>
 
                     <div className="space-y-1.5">
-                      {grp.items.map((item, idx) => (
-                        <div
-                          key={`${item.localPath}-${idx}`}
-                          className="mono-elevated px-3 py-2 flex items-center justify-between gap-3 text-xs"
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              <span className="px-1.5 py-0.5 text-[10px] border border-[var(--border)] rounded shrink-0">
-                                {item.sourceKind === "album" ? "Альбом" : "Диалог"}
-                              </span>
-                              <span className="font-medium truncate">
-                                {item.containerTitle}
-                              </span>
-                              {item.date && (
-                                <span className="text-[11px] text-[var(--text-muted)] font-mono-num shrink-0">
-                                  {formatTimestamp(item.date)}
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-[11px] text-[var(--text-muted)] font-mono-num truncate mt-0.5">
-                              {item.localPath}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              api
-                                .archiveOpenFolder(parentSubpath(item.localPath))
-                                .catch(() => {})
-                            }
-                            className="mono-btn-secondary px-2.5 py-1 text-[11px] shrink-0"
+                      {grp.items.map((item, idx) => {
+                        const isKeep = item.localPath === keepPath;
+                        const kindLabel =
+                          item.sourceKind === "album"
+                            ? "Альбом"
+                            : item.sourceKind === "wall"
+                              ? "Стена"
+                              : "Диалог";
+                        return (
+                          <div
+                            key={`${item.localPath}-${idx}`}
+                            className={`mono-elevated px-3 py-2 flex items-center justify-between gap-3 text-xs border ${
+                              isKeep
+                                ? "border-[var(--accent)]"
+                                : "border-transparent"
+                            }`}
                           >
-                            Папка
-                          </button>
-                        </div>
-                      ))}
+                            <div className="flex items-start gap-2.5 min-w-0">
+                              <input
+                                type="radio"
+                                name={`keep-${grp.sha256}`}
+                                checked={isKeep}
+                                onChange={() =>
+                                  setKeepByHash((prev) => ({
+                                    ...prev,
+                                    [grp.sha256]: item.localPath,
+                                  }))
+                                }
+                                className="mt-1 shrink-0 cursor-pointer"
+                                title="Оставить этот файл оригиналом"
+                              />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  {isKeep && (
+                                    <span className="px-1.5 py-0.5 text-[10px] rounded bg-[var(--accent)] text-[var(--accent-fg)] font-medium shrink-0">
+                                      Оригинал
+                                    </span>
+                                  )}
+                                  <span className="px-1.5 py-0.5 text-[10px] border border-[var(--border)] rounded shrink-0">
+                                    {kindLabel}
+                                  </span>
+                                  <span className="font-medium truncate">
+                                    {item.containerTitle}
+                                  </span>
+                                  {item.date && (
+                                    <span className="text-[11px] text-[var(--text-muted)] font-mono-num shrink-0">
+                                      {formatTimestamp(item.date)}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-[var(--text-muted)] font-mono-num truncate mt-0.5">
+                                  {item.localPath}
+                                </div>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                api
+                                  .archiveOpenFolder(parentSubpath(item.localPath))
+                                  .catch(() => {})
+                              }
+                              className="mono-btn-secondary px-2.5 py-1 text-[11px] shrink-0"
+                            >
+                              Папка
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 );

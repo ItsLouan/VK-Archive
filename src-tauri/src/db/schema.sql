@@ -119,6 +119,66 @@ CREATE INDEX IF NOT EXISTS idx_album_photos_album
 CREATE INDEX IF NOT EXISTS idx_album_photos_sha256
     ON album_photos(sha256);
 
+CREATE TABLE IF NOT EXISTS wall_sources (
+    source_kind TEXT NOT NULL,
+    owner_id INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    screen_name TEXT,
+    photo_url TEXT,
+    post_count INTEGER NOT NULL DEFAULT 0,
+    last_synced_at INTEGER,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (source_kind, owner_id)
+);
+
+CREATE TABLE IF NOT EXISTS wall_posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_kind TEXT NOT NULL,
+    owner_id INTEGER NOT NULL,
+    post_id INTEGER NOT NULL,
+    from_id INTEGER NOT NULL DEFAULT 0,
+    author_name TEXT NOT NULL DEFAULT '',
+    date INTEGER NOT NULL,
+    text TEXT NOT NULL DEFAULT '',
+    url TEXT,
+    item_type TEXT NOT NULL DEFAULT 'post',
+    likes_count INTEGER NOT NULL DEFAULT 0,
+    reposts_count INTEGER NOT NULL DEFAULT 0,
+    comments_count INTEGER NOT NULL DEFAULT 0,
+    views_count INTEGER NOT NULL DEFAULT 0,
+    copy_history_json TEXT,
+    added_date INTEGER,
+    UNIQUE(source_kind, owner_id, post_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_wall_posts_source_date
+    ON wall_posts(source_kind, owner_id, date DESC, post_id DESC);
+
+CREATE TABLE IF NOT EXISTS wall_attachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    wall_post_id INTEGER NOT NULL REFERENCES wall_posts(id) ON DELETE CASCADE,
+    att_key TEXT NOT NULL,
+    att_type TEXT NOT NULL,
+    title TEXT,
+    ext TEXT,
+    url TEXT,
+    local_path TEXT,
+    sha256 TEXT,
+    size_bytes INTEGER,
+    width INTEGER,
+    height INTEGER,
+    metadata_json TEXT,
+    download_status TEXT NOT NULL DEFAULT 'pending',
+    error_message TEXT,
+    UNIQUE(wall_post_id, att_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_wall_attachments_post
+    ON wall_attachments(wall_post_id);
+
+CREATE INDEX IF NOT EXISTS idx_wall_attachments_sha256
+    ON wall_attachments(sha256);
+
 CREATE TABLE IF NOT EXISTS sync_checkpoints (
     peer_id INTEGER PRIMARY KEY,
     newest_vk_id INTEGER,

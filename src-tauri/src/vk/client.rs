@@ -582,6 +582,41 @@ impl VkApiClient {
         self.call_method_with_captcha(token, "photos.get", &params, captcha)
             .await
     }
+
+    pub async fn get_wall_page_with_captcha(
+        &self,
+        token: &str,
+        owner_id: i64,
+        offset: i64,
+        count: i64,
+        captcha: Option<(&str, &str)>,
+    ) -> Result<Value, AppError> {
+        let params = vec![
+            ("owner_id", owner_id.to_string()),
+            ("offset", offset.max(0).to_string()),
+            ("count", count.clamp(1, 100).to_string()),
+            ("filter", "all".to_string()),
+            ("extended", "1".to_string()),
+        ];
+        self.call_method_with_captcha(token, "wall.get", &params, captcha)
+            .await
+    }
+
+    pub async fn get_fave_page_with_captcha(
+        &self,
+        token: &str,
+        offset: i64,
+        count: i64,
+        captcha: Option<(&str, &str)>,
+    ) -> Result<Value, AppError> {
+        let params = vec![
+            ("offset", offset.max(0).to_string()),
+            ("count", count.clamp(1, 100).to_string()),
+            ("extended", "1".to_string()),
+        ];
+        self.call_method_with_captcha(token, "fave.get", &params, captcha)
+            .await
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

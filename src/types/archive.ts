@@ -34,6 +34,60 @@ export interface AppSettings {
   convertHeicToJpg: boolean;
   keepOriginalHeic: boolean;
   autoCheckUpdates: boolean;
+  minimizeToTray: boolean;
+  autoSyncEnabled: boolean;
+  autoSyncIntervalMin: number;
+  autoSyncIncludeAlbums: boolean;
+  whisperBinaryPath: string | null;
+  whisperModel: string;
+  whisperLanguage: string;
+}
+
+export interface AutoSyncStatusDto {
+  enabled: boolean;
+  intervalMin: number;
+  includeAlbums: boolean;
+  running: boolean;
+  lastRunAt: number | null;
+  nextRunAt: number | null;
+  lastResult: string | null;
+}
+
+export interface WhisperModelInfo {
+  id: string;
+  label: string;
+  fileName: string;
+  approxMb: number;
+  installed: boolean;
+  fileSizeBytes: number | null;
+  localPath: string | null;
+}
+
+export interface WhisperStatusDto {
+  binaryFound: boolean;
+  binaryPath: string | null;
+  ffmpegFound: boolean;
+  modelsDir: string;
+  activeModel: string;
+  language: string;
+  running: boolean;
+  models: WhisperModelInfo[];
+}
+
+export interface WhisperDownloadProgressEvent {
+  modelId: string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+}
+
+export interface WhisperProgressEvent {
+  state: string;
+  total: number;
+  completed: number;
+  failed: number;
+  currentAttachmentId: number | null;
+  lastText: string | null;
+  lastError: string | null;
 }
 
 export interface UpdateInfoDto {
@@ -128,6 +182,14 @@ export interface MessageDto {
   isOutgoing: boolean;
   source: string;
   attachments: AttachmentDto[];
+}
+
+export interface MessageContextDto {
+  peerId: number;
+  targetMessageId: number;
+  messages: MessageDto[];
+  hasOlder: boolean;
+  hasNewer: boolean;
 }
 
 export interface SearchHitDto {
@@ -305,7 +367,7 @@ export interface AlbumPhotoDto {
 }
 
 export interface DuplicateItemDto {
-  sourceKind: "dialog" | "album" | string;
+  sourceKind: "dialog" | "album" | "wall" | string;
   itemId: number;
   ownerOrPeerId: number;
   containerTitle: string;
@@ -329,9 +391,120 @@ export interface DuplicatesReportDto {
   groups: DuplicateGroupDto[];
 }
 
+export interface DuplicateResolutionAction {
+  sha256: string;
+  keepLocalPath: string;
+  targetLocalPaths: string[];
+}
+
+export interface ResolveDuplicatesRequest {
+  mode: "delete" | "hardlink";
+  actions: DuplicateResolutionAction[];
+}
+
+export interface ResolveDuplicatesResult {
+  mode: string;
+  processedGroups: number;
+  filesAffected: number;
+  bytesReclaimed: number;
+  errors: string[];
+}
+
+export interface IntegrityProgressEvent {
+  phase: string;
+  checked: number;
+  total: number;
+}
+
+export interface IntegrityIssueDto {
+  sourceKind: "dialog" | "album" | "wall" | string;
+  recordId: number;
+  ownerOrPeerId: number;
+  containerTitle: string;
+  localPath: string;
+  sizeBytes: number;
+  issueKind: "missing" | "hash_mismatch" | "missing_preview" | string;
+  hasUrl: boolean;
+  expectedSha256: string | null;
+  actualSha256: string | null;
+}
+
+export interface IntegrityReportDto {
+  dbOk: boolean;
+  dbMessage: string;
+  verifiedHashes: boolean;
+  checkedFiles: number;
+  okFiles: number;
+  missingCount: number;
+  hashMismatchCount: number;
+  missingPreviewCount: number;
+  orphanCount: number;
+  orphanBytes: number;
+  orphanPaths: string[];
+  issues: IntegrityIssueDto[];
+}
+
+export interface IntegrityRepairItem {
+  sourceKind: string;
+  recordId: number;
+}
+
+export interface IntegrityResetResult {
+  resetCount: number;
+}
+
+export interface WallSourceDto {
+  sourceKind: "wall" | "fave" | string;
+  ownerId: number;
+  title: string;
+  screenName: string | null;
+  photoUrl: string | null;
+  postCount: number;
+  downloadedAttachments: number;
+  lastSyncedAt: number | null;
+}
+
+export interface WallAttachmentDto {
+  id: number;
+  wallPostId: number;
+  attType: string;
+  title: string | null;
+  ext: string | null;
+  url: string | null;
+  localPath: string | null;
+  sha256: string | null;
+  sizeBytes: number | null;
+  width: number | null;
+  height: number | null;
+  metadataJson: string | null;
+  downloadStatus: string;
+  errorMessage: string | null;
+}
+
+export interface WallPostDto {
+  id: number;
+  sourceKind: "wall" | "fave" | string;
+  ownerId: number;
+  postId: number;
+  fromId: number;
+  authorName: string;
+  date: number;
+  text: string;
+  url: string | null;
+  itemType: string;
+  likesCount: number;
+  repostsCount: number;
+  commentsCount: number;
+  viewsCount: number;
+  copyHistoryJson: string | null;
+  addedDate: number | null;
+  attachments: WallAttachmentDto[];
+}
+
 export type AppView =
   | "sync"
   | "albums"
+  | "wall"
   | "explorer"
   | "voice"
   | "analytics"

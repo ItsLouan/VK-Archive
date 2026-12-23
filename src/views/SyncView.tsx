@@ -405,10 +405,14 @@ export const SyncView: React.FC<SyncViewProps> = ({
 
           {/* Progress Telemetry */}
           <div className="mono-card p-4 space-y-3">
-            {progress.mode === "albums" ? (
+            {progress.mode !== "dialogs" ? (
               <div className="text-xs text-[var(--text-secondary)]">
                 {isRunning
-                  ? "Сейчас выполняется загрузка фотоальбомов (см. раздел «Альбомы»)."
+                  ? progress.mode === "albums"
+                    ? "Сейчас выполняется загрузка фотоальбомов (см. раздел «Альбомы»)."
+                    : progress.mode === "wall" || progress.mode === "fave"
+                      ? "Сейчас выполняется загрузка стены или закладок (см. раздел «Стена и закладки»)."
+                      : "Сейчас выполняется восстановление отсутствующих файлов (см. «Настройки»)."
                   : "Готово к загрузке диалогов."}
               </div>
             ) : (

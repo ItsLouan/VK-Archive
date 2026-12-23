@@ -1,10 +1,11 @@
 use crate::db::albums::PendingAlbumPhoto;
 use crate::db::queries::PendingDownloadItem;
+use crate::db::wall::PendingWallAttachment;
 use crate::error::{redact_sensitive, AppError};
 use reqwest::redirect::Policy;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
-use std::fs::{self, File, FileTimes};
+use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -533,6 +534,277 @@ pub async fn download_album_photo_atomic(
         }
     }
 
+    if let Err(err) = file.flush() {
+        drop(file);
+        let _ = fs::remove_file(&part_path);
+        return Err(err.into());
+    }
+    if item.date > 0 {
+        let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(item.date as u64);
+        let _ = file.set_times(FileTimes::new().set_modified(mtime));
+    }
+    drop(file);
+
+    if let Err(err) = fs::rename(&part_path, &dest_path) {
+        let _ = fs::remove_file(&part_path);
+        return Err(err.into());
+    }
+    let sha = hex::encode(hasher.finalize());
+
+    Ok(DownloadOutcome {
+        relative_path: rel_path.to_string_lossy().replace('\\', "/"),
+        sha256: sha,
+        size_bytes: written as i64,
+        ext,
+        mime_type: content_type,
+    })
+}
+
+pub async fn download_wall_attachment_atomic(
+    client: &Client,
+    archive_root: &Path,
+    item: &PendingWallAttachment,
+    max_file_size_bytes: u64,
+    cancel: &CancellationToken,
+) -> Result<DownloadOutcome, AppError> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let raw_url = item
+        .url
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::Other("Отсутствует URL вложения стены".into()))?;
+    let valid_url = validate_download_url(raw_url)?;
+
+    fs::create_dir_all(archive_root)?;
+    let canon_root = fs::canonicalize(archive_root)?;
+
+    let folder_prefix = if item.source_kind == "fave" {
+        "fave".to_string()
+    } else {
+        format!("owner_{}", item.owner_id)
+    };
+    let rel_dir = PathBuf::from("wall")
+        .join(folder_prefix)
+        .join(format!("post_{}", item.post_id));
+
+    let target_dir = canon_root.join(&rel_dir);
+    fs::create_dir_all(&target_dir)?;
+    let canon_dir = fs::canonicalize(&target_dir)?;
+    if !canon_dir.starts_with(&canon_root) {
+        return Err(AppError::UnsafePath(
+            "Путь назначения выходит за пределы каталога архива".into(),
+        ));
+    }
+
+    let safe_base = item
+        .title
+        .as_deref()
+        .map(|s| sanitize_filename_component(s, 80))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{}_{}", item.att_type, item.id));
+
+    let pre_ext = item
+        .ext
+        .as_deref()
+        .map(|s| {
+            s.trim()
+                .trim_start_matches('.')
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(10)
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|e| !e.is_empty());
+
+    // Pre-check existing file on disk BEFORE issuing HTTP GET
+    if let Some(ref known_ext) = pre_ext {
+        let pre_name = if safe_base.to_ascii_lowercase().ends_with(&format!(".{known_ext}")) {
+            format!("{}_{}", item.id, safe_base)
+        } else {
+            format!("{}_{}.{known_ext}", item.id, safe_base)
+        };
+        let pre_rel = rel_dir.join(&pre_name);
+        let pre_dest = canon_dir.join(&pre_name);
+        if let Ok(sym) = fs::symlink_metadata(&pre_dest) {
+            if !sym.file_type().is_symlink() && sym.is_file() && sym.len() > 0 {
+                let sha = compute_file_sha256(&pre_dest)?;
+                return Ok(DownloadOutcome {
+                    relative_path: pre_rel.to_string_lossy().replace('\\', "/"),
+                    sha256: sha,
+                    size_bytes: sym.len() as i64,
+                    ext: known_ext.clone(),
+                    mime_type: None,
+                });
+            }
+        }
+    }
+
+    let mut attempt = 0u32;
+    let mut resp = loop {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        attempt += 1;
+        let res = client.get(valid_url.clone()).send().await;
+        match res {
+            Ok(r) if r.status().is_success() => break r,
+            Ok(r) if (r.status().as_u16() == 429 || r.status().is_server_error()) && attempt < 3 => {
+                tokio::time::sleep(Duration::from_millis(600 * u64::from(attempt))).await;
+            }
+            Ok(r) => {
+                return Err(AppError::Network(format!(
+                    "HTTP {} при скачивании вложения стены #{}",
+                    r.status(),
+                    item.id
+                )));
+            }
+            Err(_) if attempt < 3 => {
+                tokio::time::sleep(Duration::from_millis(600 * u64::from(attempt))).await;
+            }
+            Err(e) => {
+                return Err(AppError::Network(redact_sensitive(&e.to_string())));
+            }
+        }
+    };
+
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    if let Some(ct) = content_type.as_deref() {
+        let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if item.att_type == "photo" {
+            if !mime.starts_with("image/") && mime != "application/octet-stream" {
+                return Err(AppError::UnsafeUrl(format!(
+                    "Неожиданный Content-Type для фото стены: {mime}"
+                )));
+            }
+            if mime == "image/svg+xml" {
+                return Err(AppError::UnsafeUrl(
+                    "Загрузка SVG в качестве фото запрещена".into(),
+                ));
+            }
+        } else if matches!(
+            mime.as_str(),
+            "text/html" | "application/xhtml+xml" | "image/svg+xml"
+        ) && item.att_type != "doc"
+        {
+            return Err(AppError::UnsafeUrl(format!(
+                "Недопустимый Content-Type для вложения стены: {mime}"
+            )));
+        }
+    }
+
+    let ext = pre_ext
+        .or_else(|| {
+            content_type.as_deref().and_then(|ct| {
+                let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+                match mime.as_str() {
+                    "image/jpeg" | "image/jpg" => Some("jpg".into()),
+                    "image/png" => Some("png".into()),
+                    "image/webp" => Some("webp".into()),
+                    "image/gif" => Some("gif".into()),
+                    "image/heic" | "image/heif" => Some("heic".into()),
+                    "application/pdf" => Some("pdf".into()),
+                    _ => None,
+                }
+            })
+        })
+        .unwrap_or_else(|| {
+            if item.att_type == "photo" {
+                "jpg".into()
+            } else {
+                "bin".into()
+            }
+        });
+
+    let file_name = if safe_base.to_ascii_lowercase().ends_with(&format!(".{ext}")) {
+        format!("{}_{}", item.id, safe_base)
+    } else {
+        format!("{}_{}.{ext}", item.id, safe_base)
+    };
+
+    let rel_path = rel_dir.join(&file_name);
+    let dest_path = canon_dir.join(&file_name);
+
+    if let Ok(sym) = fs::symlink_metadata(&dest_path) {
+        if sym.file_type().is_symlink() {
+            return Err(AppError::UnsafePath(
+                "Целевой путь является символической ссылкой".into(),
+            ));
+        }
+        if sym.is_file() && sym.len() > 0 {
+            let sha = compute_file_sha256(&dest_path)?;
+            return Ok(DownloadOutcome {
+                relative_path: rel_path.to_string_lossy().replace('\\', "/"),
+                sha256: sha,
+                size_bytes: sym.len() as i64,
+                ext,
+                mime_type: content_type,
+            });
+        }
+    }
+
+    let expected_len = resp.content_length();
+    if let Some(len) = expected_len {
+        if len > max_file_size_bytes {
+            return Err(AppError::Other(format!(
+                "Файл превышает лимит размера ({len} > {max_file_size_bytes} байт)"
+            )));
+        }
+    }
+
+    let nonce: u32 = rand::random();
+    let part_path = PathBuf::from(format!("{}.{}.{nonce:08x}.part", dest_path.display(), item.id));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&part_path)?;
+    let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
+
+    let stream_res: Result<(), AppError> = loop {
+        if cancel.is_cancelled() {
+            break Err(AppError::Cancelled);
+        }
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if cancel.is_cancelled() {
+                    break Err(AppError::Cancelled);
+                }
+                written = written.saturating_add(chunk.len() as u64);
+                if written > max_file_size_bytes {
+                    break Err(AppError::Other("Превышен максимальный размер файла".into()));
+                }
+                file.write_all(&chunk)?;
+                hasher.update(&chunk);
+            }
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(AppError::Network(redact_sensitive(&e.to_string()))),
+        }
+    };
+
+    if let Err(err) = stream_res {
+        drop(file);
+        let _ = fs::remove_file(&part_path);
+        return Err(err);
+    }
+    if written == 0 {
+        drop(file);
+        let _ = fs::remove_file(&part_path);
+        return Err(AppError::Network("Сервер вернул пустой файл (0 байт)".into()));
+    }
+    if let Some(exp) = expected_len {
+        if written != exp {
+            drop(file);
+            let _ = fs::remove_file(&part_path);
+            return Err(AppError::Network(format!(
+                "Неполная загрузка файла ({written} из {exp} байт)"
+            )));
+        }
+    }
     if let Err(err) = file.flush() {
         drop(file);
         let _ = fs::remove_file(&part_path);

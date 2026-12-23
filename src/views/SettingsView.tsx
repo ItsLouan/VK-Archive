@@ -3,6 +3,8 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   CheckCircle2,
   ClipboardPaste,
+  Clock,
+  Database,
   Download,
   ExternalLink,
   FolderOpen,
@@ -21,10 +23,13 @@ import type {
   AppSettings,
   AuthBridgeSessionDto,
   AuthStatusDto,
+  AutoSyncStatusDto,
   DownloadedUpdateDto,
+  IntegrityProgressEvent,
+  IntegrityReportDto,
   UpdateInfoDto,
 } from "../types/archive";
-import { formatError } from "../utils/format";
+import { formatBytes, formatError, formatTimestamp } from "../utils/format";
 import { THEME_PRESETS, type ThemeId } from "../utils/themes";
 
 const INSTALL_KIND_LABELS: Record<string, string> = {
@@ -63,9 +68,46 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [downloadedUpdate, setDownloadedUpdate] = useState<DownloadedUpdateDto | null>(null);
   const [updateMsg, setUpdateMsg] = useState<string | null>(null);
 
+  // Archive integrity state
+  const [verifyHashes, setVerifyHashes] = useState(false);
+  const [checkingIntegrity, setCheckingIntegrity] = useState(false);
+  const [integrityProgress, setIntegrityProgress] = useState<IntegrityProgressEvent | null>(
+    null
+  );
+  const [integrityReport, setIntegrityReport] = useState<IntegrityReportDto | null>(null);
+  const [selectedIssues, setSelectedIssues] = useState<Set<string>>(new Set());
+  const [integrityMsg, setIntegrityMsg] = useState<string | null>(null);
+  const [repairingIntegrity, setRepairingIntegrity] = useState(false);
+
+  // Auto-sync status
+  const [autoSyncStatus, setAutoSyncStatus] = useState<AutoSyncStatusDto | null>(null);
+  const [triggeringAutoSync, setTriggeringAutoSync] = useState(false);
+
   useEffect(() => {
     setRememberToken(settings.rememberToken);
   }, [settings.rememberToken]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    let unlistenAutoSync: (() => void) | null = null;
+    api.onIntegrityProgress((ev) => setIntegrityProgress(ev)).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    api.autosyncGetStatus().then((st) => {
+      if (!disposed) setAutoSyncStatus(st);
+    }).catch(() => {});
+    api.onAutoSyncStatus((ev) => setAutoSyncStatus(ev)).then((fn) => {
+      if (disposed) fn();
+      else unlistenAutoSync = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+      unlistenAutoSync?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (auth?.authenticated && bridgeSession) {
@@ -239,6 +281,91 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       await api.updateLaunchInstaller(downloadedUpdate.filePath);
     } catch (e) {
       setUpdateMsg(formatError(e));
+    }
+  };
+
+  const issueKey = (sourceKind: string, recordId: number) =>
+    `${sourceKind}:${recordId}`;
+
+  const handleRunIntegrityCheck = async () => {
+    setCheckingIntegrity(true);
+    setIntegrityMsg(null);
+    setIntegrityProgress(null);
+    try {
+      const report = await api.archiveVerifyIntegrity(verifyHashes);
+      setIntegrityReport(report);
+      const selectable = report.issues
+        .filter((i) => i.issueKind !== "missing_preview" && i.hasUrl)
+        .map((i) => issueKey(i.sourceKind, i.recordId));
+      setSelectedIssues(new Set(selectable));
+      if (report.missingCount === 0 && report.hashMismatchCount === 0 && report.dbOk) {
+        setIntegrityMsg(
+          `Архив в порядке: проверено ${report.checkedFiles} файлов, повреждений нет.`
+        );
+      }
+    } catch (e) {
+      setIntegrityMsg(formatError(e));
+    } finally {
+      setCheckingIntegrity(false);
+    }
+  };
+
+  const toggleIntegrityIssue = (key: string) => {
+    setSelectedIssues((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const getSelectedRepairItems = () => {
+    if (!integrityReport) return [];
+    const seen = new Set<string>();
+    const items: { sourceKind: string; recordId: number }[] = [];
+    for (const issue of integrityReport.issues) {
+      if (issue.issueKind === "missing_preview") continue;
+      const k = issueKey(issue.sourceKind, issue.recordId);
+      if (selectedIssues.has(k) && !seen.has(k)) {
+        seen.add(k);
+        items.push({ sourceKind: issue.sourceKind, recordId: issue.recordId });
+      }
+    }
+    return items;
+  };
+
+  const handleResetIntegritySelected = async () => {
+    const items = getSelectedRepairItems();
+    if (items.length === 0) return;
+    setRepairingIntegrity(true);
+    setIntegrityMsg(null);
+    try {
+      const res = await api.archiveResetIntegrityItems(items);
+      setIntegrityMsg(
+        `Сброшен статус для ${res.resetCount} записей — они будут докачаны при следующей синхронизации.`
+      );
+      await handleRunIntegrityCheck();
+    } catch (e) {
+      setIntegrityMsg(formatError(e));
+    } finally {
+      setRepairingIntegrity(false);
+    }
+  };
+
+  const handleRepairIntegritySelected = async () => {
+    const items = getSelectedRepairItems();
+    if (items.length === 0) return;
+    setRepairingIntegrity(true);
+    setIntegrityMsg(null);
+    try {
+      await api.syncRepairMissing(items);
+      setIntegrityMsg(
+        `Запущена докачка ${items.length} отсутствующих файлов. Следите за прогрессом в журнале загрузок.`
+      );
+    } catch (e) {
+      setIntegrityMsg(formatError(e));
+    } finally {
+      setRepairingIntegrity(false);
     }
   };
 
@@ -615,6 +742,285 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </label>
           )}
         </div>
+      </div>
+
+      {/* Background Mode & Auto-Sync */}
+      <div className="mono-card p-5 space-y-3.5">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider">
+            <Clock className="w-4 h-4" />
+            <span>Фоновый режим и автосинхронизация</span>
+          </div>
+          <button
+            type="button"
+            disabled={triggeringAutoSync || !auth?.authenticated}
+            onClick={async () => {
+              setTriggeringAutoSync(true);
+              try {
+                const st = await api.autosyncTriggerNow();
+                setAutoSyncStatus(st);
+              } catch (e) {
+                setStatusMsg(formatError(e));
+              } finally {
+                setTriggeringAutoSync(false);
+              }
+            }}
+            className="mono-btn-secondary px-2.5 py-1 text-[11px] flex items-center gap-1.5"
+          >
+            <RefreshCw className={`w-3 h-3 ${triggeringAutoSync ? "animate-spin" : ""}`} />
+            <span>Досинхронизировать сейчас</span>
+          </button>
+        </div>
+
+        <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
+          <input
+            type="checkbox"
+            checked={settings.minimizeToTray}
+            onChange={(e) => handleUpdateLimits({ minimizeToTray: e.target.checked })}
+          />
+          <span>Сворачивать в системный трей при закрытии окна</span>
+        </label>
+
+        <div className="border-t border-[var(--border)] pt-3 space-y-2.5">
+          <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={settings.autoSyncEnabled}
+              onChange={(e) => handleUpdateLimits({ autoSyncEnabled: e.target.checked })}
+            />
+            <span>Автоматически досинхронизировать сохранённые диалоги по расписанию</span>
+          </label>
+
+          {settings.autoSyncEnabled && (
+            <div className="pl-5 space-y-2.5 text-xs">
+              <div className="flex items-center gap-2.5">
+                <span className="text-[var(--text-muted)]">Интервал:</span>
+                <select
+                  value={settings.autoSyncIntervalMin}
+                  onChange={(e) =>
+                    handleUpdateLimits({ autoSyncIntervalMin: Number(e.target.value) || 60 })
+                  }
+                  className="mono-input px-2.5 py-1 text-xs"
+                >
+                  <option value={15}>Каждые 15 минут</option>
+                  <option value={30}>Каждые 30 минут</option>
+                  <option value={60}>Каждый час</option>
+                  <option value={180}>Каждые 3 часа</option>
+                  <option value={360}>Каждые 6 часов</option>
+                  <option value={1440}>Раз в сутки</option>
+                </select>
+              </div>
+              <label className="flex items-center gap-2 text-[var(--text-muted)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.autoSyncIncludeAlbums}
+                  onChange={(e) =>
+                    handleUpdateLimits({ autoSyncIncludeAlbums: e.target.checked })
+                  }
+                />
+                <span>Также обновлять сохранённые фотоальбомы</span>
+              </label>
+            </div>
+          )}
+
+          {autoSyncStatus && (
+            <div className="mono-elevated px-3 py-2 text-[11px] text-[var(--text-secondary)] space-y-0.5 font-mono-num">
+              {autoSyncStatus.lastRunAt && (
+                <div>Последний запуск: {formatTimestamp(autoSyncStatus.lastRunAt)}</div>
+              )}
+              {autoSyncStatus.nextRunAt && settings.autoSyncEnabled && (
+                <div>Следующий запуск: {formatTimestamp(autoSyncStatus.nextRunAt)}</div>
+              )}
+              {autoSyncStatus.lastResult && <div>Статус: {autoSyncStatus.lastResult}</div>}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Archive Integrity Verification */}
+      <div className="mono-card p-5 space-y-3">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider">
+            <Database className="w-4 h-4" />
+            <span>Целостность архива</span>
+          </div>
+          <button
+            type="button"
+            onClick={handleRunIntegrityCheck}
+            disabled={checkingIntegrity}
+            className="mono-btn-secondary px-2.5 py-1 text-[11px] flex items-center gap-1.5"
+          >
+            <RefreshCw className={`w-3 h-3 ${checkingIntegrity ? "animate-spin" : ""}`} />
+            <span>{checkingIntegrity ? "Проверка..." : "Проверить архив"}</span>
+          </button>
+        </div>
+
+        <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
+          <input
+            type="checkbox"
+            checked={verifyHashes}
+            onChange={(e) => setVerifyHashes(e.target.checked)}
+          />
+          <span>Сверять контрольные суммы SHA-256 (дольше на больших архивах)</span>
+        </label>
+
+        {checkingIntegrity && integrityProgress && (
+          <div className="mono-elevated p-3 space-y-1.5 text-xs">
+            <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
+              <span>{integrityProgress.phase}</span>
+              <span className="font-mono-num">
+                {integrityProgress.checked} / {integrityProgress.total}
+              </span>
+            </div>
+            <div className="h-1.5 rounded bg-[var(--bg)] overflow-hidden">
+              <div
+                className="h-full bg-[var(--accent)] transition-all"
+                style={{
+                  width: `${
+                    integrityProgress.total > 0
+                      ? Math.min(
+                          100,
+                          Math.round(
+                            (integrityProgress.checked / integrityProgress.total) * 100
+                          )
+                        )
+                      : 0
+                  }%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {integrityMsg && (
+          <div className="mono-elevated px-3 py-2 text-xs">{integrityMsg}</div>
+        )}
+
+        {integrityReport && (
+          <div className="space-y-3 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <div className="mono-elevated p-2.5">
+                <div className="text-[10px] text-[var(--text-muted)]">SQLite</div>
+                <div className="font-semibold mt-0.5">
+                  {integrityReport.dbOk ? "OK" : integrityReport.dbMessage}
+                </div>
+              </div>
+              <div className="mono-elevated p-2.5">
+                <div className="text-[10px] text-[var(--text-muted)]">Проверено</div>
+                <div className="font-semibold font-mono-num mt-0.5">
+                  {integrityReport.okFiles} / {integrityReport.checkedFiles}
+                </div>
+              </div>
+              <div className="mono-elevated p-2.5">
+                <div className="text-[10px] text-[var(--text-muted)]">
+                  Пропало / повреждено
+                </div>
+                <div className="font-semibold font-mono-num mt-0.5">
+                  {integrityReport.missingCount} / {integrityReport.hashMismatchCount}
+                </div>
+              </div>
+              <div className="mono-elevated p-2.5">
+                <div className="text-[10px] text-[var(--text-muted)]">
+                  Неучтённые файлы
+                </div>
+                <div className="font-semibold font-mono-num mt-0.5">
+                  {integrityReport.orphanCount} ({formatBytes(integrityReport.orphanBytes)})
+                </div>
+              </div>
+            </div>
+
+            {integrityReport.issues.length > 0 && (
+              <div className="space-y-2">
+                {integrityReport.issues.length >= 1000 && (
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    Показаны первые 1000 найденных проблем.
+                  </div>
+                )}
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-[11px] text-[var(--text-secondary)]">
+                    Выбрано для восстановления: {selectedIssues.size}
+                  </span>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      disabled={
+                        repairingIntegrity ||
+                        selectedIssues.size === 0 ||
+                        !integrityReport.issues.some(
+                          (i) =>
+                            i.hasUrl &&
+                            selectedIssues.has(issueKey(i.sourceKind, i.recordId))
+                        )
+                      }
+                      onClick={handleRepairIntegritySelected}
+                      className="mono-btn-primary px-2.5 py-1 text-[11px]"
+                    >
+                      Докачать выбранные
+                    </button>
+                    <button
+                      type="button"
+                      disabled={repairingIntegrity || selectedIssues.size === 0}
+                      onClick={handleResetIntegritySelected}
+                      className="mono-btn-secondary px-2.5 py-1 text-[11px]"
+                    >
+                      Сбросить статус в БД
+                    </button>
+                  </div>
+                </div>
+                <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+                  {integrityReport.issues.map((issue, idx) => {
+                    const key = issueKey(issue.sourceKind, issue.recordId);
+                    const selectable = issue.issueKind !== "missing_preview";
+                    const badge =
+                      issue.issueKind === "hash_mismatch"
+                        ? "Повреждён SHA-256"
+                        : issue.issueKind === "missing_preview"
+                          ? "Нет обложки"
+                          : "Файл не найден";
+                    return (
+                      <label
+                        key={`${key}-${idx}`}
+                        className="mono-elevated px-3 py-2 flex items-start gap-2.5 cursor-pointer"
+                      >
+                        {selectable && (
+                          <input
+                            type="checkbox"
+                            checked={selectedIssues.has(key)}
+                            onChange={() => toggleIntegrityIssue(key)}
+                            className="mt-0.5"
+                          />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="px-1.5 py-0.5 text-[10px] border border-[var(--border)] rounded">
+                              {badge}
+                            </span>
+                            {!issue.hasUrl && issue.issueKind !== "missing_preview" && (
+                              <span className="px-1.5 py-0.5 text-[10px] border border-[var(--border)] rounded text-[var(--text-muted)]">
+                                Нет прямой ссылки
+                              </span>
+                            )}
+                            <span className="font-medium truncate">
+                              {issue.containerTitle}
+                            </span>
+                            {issue.sizeBytes > 0 && (
+                              <span className="text-[11px] text-[var(--text-muted)] font-mono-num">
+                                {formatBytes(issue.sizeBytes)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-[var(--text-muted)] font-mono-num truncate mt-0.5">
+                            {issue.localPath}
+                          </div>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* App Updates */}

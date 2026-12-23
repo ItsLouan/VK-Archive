@@ -19,6 +19,7 @@ import { ImportView } from "./views/ImportView";
 import { SettingsView } from "./views/SettingsView";
 import { SyncView } from "./views/SyncView";
 import { VoiceHubView } from "./views/VoiceHubView";
+import { WallView } from "./views/WallView";
 
 const DEFAULT_SETTINGS: AppSettings = {
   archiveRoot: "",
@@ -38,6 +39,13 @@ const DEFAULT_SETTINGS: AppSettings = {
   convertHeicToJpg: true,
   keepOriginalHeic: true,
   autoCheckUpdates: true,
+  minimizeToTray: false,
+  autoSyncEnabled: false,
+  autoSyncIntervalMin: 60,
+  autoSyncIncludeAlbums: false,
+  whisperBinaryPath: null,
+  whisperModel: "base",
+  whisperLanguage: "ru",
 };
 
 const INITIAL_PROGRESS: SyncProgressEvent = {
@@ -160,8 +168,21 @@ export const App: React.FC = () => {
           onGoSettings={() => setView("settings")}
         />
       )}
+      {view === "wall" && (
+        <WallView
+          auth={auth}
+          progress={progress}
+          logs={logs}
+          onGoSettings={() => setView("settings")}
+        />
+      )}
       {view === "explorer" && <ExplorerView />}
-      {view === "voice" && <VoiceHubView />}
+      {view === "voice" && (
+        <VoiceHubView
+          settings={settings}
+          onSettingsChange={handleSettingsChange}
+        />
+      )}
       {view === "analytics" && <AnalyticsView />}
       {view === "import" && <ImportView />}
       {view === "settings" && (

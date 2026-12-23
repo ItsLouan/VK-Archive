@@ -16,11 +16,17 @@ describe("App Monochrome UI", () => {
     expect(screen.getByRole("button", { name: /Галерея/i })).toBeTruthy();
     expect(screen.getByRole("button", { name: /Повторы файлов/i })).toBeTruthy();
 
+    fireEvent.click(screen.getByRole("button", { name: /^Стена и закладки$/i }));
+    expect(screen.getByRole("heading", { name: "Стена и закладки" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Стена \(wall\.get\)/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Мои закладки \(fave\.get\)/i })).toBeTruthy();
+
     fireEvent.click(screen.getByRole("button", { name: /^Чаты$/i }));
     expect(screen.getByPlaceholderText(/Поиск по сообщениям и голосовым/i)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /^Голосовые$/i }));
     expect(screen.getByText("Голосовые сообщения")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /whisper\.cpp/i })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /^Статистика$/i }));
     expect(screen.getByRole("heading", { name: "Статистика" })).toBeTruthy();
@@ -45,6 +51,8 @@ describe("App Monochrome UI", () => {
     expect(screen.getAllByText(/ItsLouan/i).length).toBeGreaterThan(0);
     expect(screen.queryByText(/Войти через VK ID/i)).toBeNull();
     expect(screen.getByText(/Конвертировать фото HEIC в JPG/i)).toBeTruthy();
+    expect(screen.getByText(/Фоновый режим и автосинхронизация/i)).toBeTruthy();
+    expect(screen.getByText(/Целостность архива/i)).toBeTruthy();
 
     expect(document.documentElement.classList.contains("dark")).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: /Monokai Pink/i }));

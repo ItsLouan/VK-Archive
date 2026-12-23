@@ -6,6 +6,7 @@ import type {
   ArchivedAlbumDto,
   AuthBridgeSessionDto,
   AuthStatusDto,
+  AutoSyncStatusDto,
   CaptchaPromptEvent,
   ConversationsPage,
   DialogAnalyticsDto,
@@ -14,14 +15,27 @@ import type {
   ExportResult,
   ImportProgressEvent,
   ImportSummary,
+  IntegrityProgressEvent,
+  IntegrityRepairItem,
+  IntegrityReportDto,
+  IntegrityResetResult,
+  MessageContextDto,
   MessageDto,
   PeerRecord,
+  ResolveDuplicatesRequest,
+  ResolveDuplicatesResult,
   SearchHitDto,
   SyncLogEvent,
   SyncProgressEvent,
   UpdateInfoDto,
   VkAlbumsListResponse,
   VoiceMessageItemDto,
+  WallPostDto,
+  WallSourceDto,
+  WhisperDownloadProgressEvent,
+  WhisperModelInfo,
+  WhisperProgressEvent,
+  WhisperStatusDto,
 } from "../types/archive";
 
 const hasTauriRuntime = (): boolean =>
@@ -38,6 +52,18 @@ export const api = {
   settingsGet: () => invoke<AppSettings>("settings_get"),
   settingsUpdate: (newSettings: AppSettings) =>
     invoke<AppSettings>("settings_update", { newSettings }),
+  autosyncGetStatus: () => invoke<AutoSyncStatusDto>("autosync_get_status"),
+  autosyncTriggerNow: () => invoke<AutoSyncStatusDto>("autosync_trigger_now"),
+  whisperGetStatus: () => invoke<WhisperStatusDto>("whisper_get_status"),
+  whisperDownloadModel: (modelId: string) =>
+    invoke<WhisperModelInfo>("whisper_download_model", { modelId }),
+  whisperTranscribeStart: (req: {
+    peerId?: number | null;
+    attachmentIds?: number[] | null;
+    modelId?: string | null;
+    language?: string | null;
+  }) => invoke<void>("whisper_transcribe_start", { req }),
+  whisperTranscribeStop: () => invoke<void>("whisper_transcribe_stop"),
   archiveOpenFolder: (subpath?: string) =>
     invoke<void>("archive_open_folder", { subpath: subpath ?? null }),
 
@@ -67,6 +93,39 @@ export const api = {
     }[];
     fullRescan?: boolean;
   }) => invoke<void>("sync_albums_start", { req }),
+  syncWallStart: (req: {
+    mode: "wall" | "fave";
+    ownerInput?: string | null;
+    downloadMedia: boolean;
+    maxPosts?: number | null;
+    fullRescan?: boolean;
+  }) => invoke<void>("sync_wall_start", { req }),
+  archiveListWallSources: () =>
+    invoke<WallSourceDto[]>("archive_list_wall_sources"),
+  archiveGetWallPosts: (
+    sourceKind: string,
+    ownerId: number | null,
+    query: string | null,
+    limit: number,
+    offset: number
+  ) =>
+    invoke<WallPostDto[]>("archive_get_wall_posts", {
+      sourceKind,
+      ownerId,
+      query,
+      limit,
+      offset,
+    }),
+  archiveExportWall: (
+    sourceKind: string,
+    ownerId: number | null,
+    format: "json" | "html"
+  ) =>
+    invoke<ExportResult>("archive_export_wall", {
+      sourceKind,
+      ownerId,
+      format,
+    }),
   syncPause: () => invoke<void>("sync_pause"),
   syncResume: () => invoke<void>("sync_resume"),
   syncStop: () => invoke<void>("sync_stop"),
@@ -92,21 +151,47 @@ export const api = {
     invoke<DuplicatesReportDto>("archive_find_duplicates", {
       limit: limit ?? 200,
     }),
+  archiveResolveDuplicates: (req: ResolveDuplicatesRequest) =>
+    invoke<ResolveDuplicatesResult>("archive_resolve_duplicates", { req }),
+  archiveVerifyIntegrity: (verifyHashes: boolean) =>
+    invoke<IntegrityReportDto>("archive_verify_integrity", { verifyHashes }),
+  archiveResetIntegrityItems: (items: IntegrityRepairItem[]) =>
+    invoke<IntegrityResetResult>("archive_reset_integrity_items", { items }),
+  syncRepairMissing: (items: IntegrityRepairItem[]) =>
+    invoke<void>("sync_repair_missing", { items }),
   archiveGetMessages: (
     peerId: number,
     limit: number,
     offset: number,
-    attTypeFilter?: string | null
+    attTypeFilter?: string | null,
+    dateFrom?: number | null,
+    dateTo?: number | null
   ) =>
     invoke<MessageDto[]>("archive_get_messages", {
       peerId,
       limit,
       offset,
       attTypeFilter: attTypeFilter ?? null,
+      dateFrom: dateFrom ?? null,
+      dateTo: dateTo ?? null,
+    }),
+  archiveGetMessageContext: (
+    peerId: number,
+    messageId: number,
+    before?: number,
+    after?: number
+  ) =>
+    invoke<MessageContextDto>("archive_get_message_context", {
+      peerId,
+      messageId,
+      before: before ?? 40,
+      after: after ?? 40,
     }),
   archiveSearchFts: (query: {
     query: string;
     peerId?: number | null;
+    dateFrom?: number | null;
+    dateTo?: number | null;
     sourceKind?: string | null;
     attType?: string | null;
     limit?: number;
@@ -181,5 +266,31 @@ export const api = {
   onAuthBridgeCompleted: (cb: (ev: AuthStatusDto) => void): Promise<UnlistenFn> =>
     hasTauriRuntime()
       ? listen<AuthStatusDto>("auth:bridge-completed", (e) => cb(e.payload))
+      : Promise.resolve(() => {}),
+  onIntegrityProgress: (
+    cb: (ev: IntegrityProgressEvent) => void
+  ): Promise<UnlistenFn> =>
+    hasTauriRuntime()
+      ? listen<IntegrityProgressEvent>("integrity:progress", (e) => cb(e.payload))
+      : Promise.resolve(() => {}),
+  onAutoSyncStatus: (
+    cb: (ev: AutoSyncStatusDto) => void
+  ): Promise<UnlistenFn> =>
+    hasTauriRuntime()
+      ? listen<AutoSyncStatusDto>("autosync:status", (e) => cb(e.payload))
+      : Promise.resolve(() => {}),
+  onWhisperProgress: (
+    cb: (ev: WhisperProgressEvent) => void
+  ): Promise<UnlistenFn> =>
+    hasTauriRuntime()
+      ? listen<WhisperProgressEvent>("whisper:progress", (e) => cb(e.payload))
+      : Promise.resolve(() => {}),
+  onWhisperDownloadProgress: (
+    cb: (ev: WhisperDownloadProgressEvent) => void
+  ): Promise<UnlistenFn> =>
+    hasTauriRuntime()
+      ? listen<WhisperDownloadProgressEvent>("whisper:download-progress", (e) =>
+          cb(e.payload)
+        )
       : Promise.resolve(() => {}),
 };

@@ -22,13 +22,15 @@ pub fn handle_archive_protocol(
     let rel_path = Path::new(rel_str);
     let mut comp_iter = rel_path.components();
     let allowed_subroot = match comp_iter.next() {
-        Some(Component::Normal(first)) if matches!(first.to_str(), Some("media" | "albums")) => {
+        Some(Component::Normal(first))
+            if matches!(first.to_str(), Some("media" | "albums" | "wall")) =>
+        {
             first.to_os_string()
         }
         _ => {
             return text_response(
                 StatusCode::FORBIDDEN,
-                "Only media/ and albums/ paths are accessible",
+                "Only media/, albums/, and wall/ paths are accessible",
             )
         }
     };

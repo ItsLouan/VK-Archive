@@ -4,9 +4,24 @@ on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/publish (defaults to current ref)"
+        required: false
+        type: string
+      force_publish:
+        description: "Publish even if release already has assets"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -16,34 +31,47 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       skip: ${{ steps.check_release.outputs.skip }}
+      release_tag: ${{ steps.check_release.outputs.release_tag }}
     steps:
       - name: Check existing release assets
         id: check_release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          GH_REF_NAME: ${{ github.ref_name }}
+          GH_REF_NAME: ${{ inputs.tag || github.ref_name }}
+          FORCE_PUBLISH: ${{ inputs.force_publish || false }}
         run: |
+          if [[ ! "$GH_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag '${GH_REF_NAME}'. Expected semver tag like v3.2.0."
+            exit 1
+          fi
           skip="false"
-          encoded_tag=$(jq -rn --arg v "$GH_REF_NAME" '$v|@uri')
-          if resp=$(curl -fsSL \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${GH_REPO}/releases/tags/${encoded_tag}" 2>/dev/null); then
-            count=$(printf '%s' "$resp" | jq '.assets | length')
-            if [ "${count:-0}" -gt 0 ]; then
-              skip="true"
+          if [ "$FORCE_PUBLISH" != "true" ]; then
+            encoded_tag=$(jq -rn --arg v "$GH_REF_NAME" '$v|@uri')
+            if resp=$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GH_REPO}/releases/tags/${encoded_tag}" 2>/dev/null); then
+              count=$(printf '%s' "$resp" | jq '.assets | length')
+              if [ "${count:-0}" -gt 0 ]; then
+                skip="true"
+              fi
             fi
           fi
           echo "skip=${skip}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${GH_REF_NAME}" >> "$GITHUB_OUTPUT"
 
   build-windows:
     needs: prepare
     if: needs.prepare.outputs.skip != 'true'
+    timeout-minutes: 45
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.release_tag }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -71,7 +99,7 @@ jobs:
           Copy-Item "src-tauri\target\release\bundle\nsis\VK Archive_${ver}_x64-setup.exe" "dist-release\VK-Archive_${ver}_x64-setup.exe"
           Copy-Item "src-tauri\target\release\vk-archive.exe" "dist-release\VK-Archive_${ver}_x64-portable.exe"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows
           path: dist-release/*
@@ -79,10 +107,14 @@ jobs:
   build-macos:
     needs: prepare
     if: needs.prepare.outputs.skip != 'true'
+    timeout-minutes: 45
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.release_tag }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -103,10 +135,10 @@ jobs:
         run: |
           ver=$(jq -r '.version' src-tauri/tauri.conf.json)
           mkdir -p dist-release
-          dmg_file=$(ls src-tauri/target/release/bundle/dmg/*.dmg | head -n 1)
+          dmg_file=$(find src-tauri/target/release/bundle/dmg -maxdepth 1 -name '*.dmg' -print -quit)
           cp "$dmg_file" "dist-release/VK-Archive_${ver}_aarch64.dmg"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-macos
           path: dist-release/*
@@ -114,16 +146,20 @@ jobs:
   build-linux:
     needs: prepare
     if: needs.prepare.outputs.skip != 'true'
+    timeout-minutes: 45
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.release_tag }}
+          persist-credentials: false
 
       - name: Install Linux system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libdbus-1-dev xdg-utils file
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -145,24 +181,45 @@ jobs:
         run: |
           ver=$(jq -r '.version' src-tauri/tauri.conf.json)
           mkdir -p dist-release
-          deb_file=$(ls src-tauri/target/release/bundle/deb/*.deb | head -n 1)
-          appimage_file=$(ls src-tauri/target/release/bundle/appimage/*.AppImage | head -n 1)
+          deb_file=$(find src-tauri/target/release/bundle/deb -maxdepth 1 -name '*.deb' -print -quit)
+          appimage_file=$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' -print -quit)
           cp "$deb_file" "dist-release/VK-Archive_${ver}_amd64.deb"
           cp "$appimage_file" "dist-release/VK-Archive_${ver}_amd64.AppImage"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-linux
           path: dist-release/*
 
   publish:
     needs: [prepare, build-windows, build-macos, build-linux]
-    if: needs.prepare.outputs.skip != 'true'
+    if: >-
+      always() &&
+      needs.prepare.outputs.skip != 'true' &&
+      needs.build-windows.result == 'success' &&
+      needs.build-linux.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Report build matrix summary
+        env:
+          MACOS_RESULT: ${{ needs.build-macos.result }}
+        run: |
+          echo "Windows: ${{ needs.build-windows.result }}"
+          echo "Linux: ${{ needs.build-linux.result }}"
+          echo "macOS: ${MACOS_RESULT}"
+          if [ "$MACOS_RESULT" != "success" ]; then
+            echo "::warning::macOS build ended with status '${MACOS_RESULT}'. Publishing Windows and Linux assets without blocking the release."
+            {
+              echo "### Partial Platform Publish"
+              echo "- Windows: \`${{ needs.build-windows.result }}\`"
+              echo "- Linux: \`${{ needs.build-linux.result }}\`"
+              echo "- macOS: \`${MACOS_RESULT}\` (skipped to avoid blocking release on runner queue outages; re-run via \`workflow_dispatch\` with \`force_publish: true\` once macOS runners recover)."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: dist-release
@@ -171,12 +228,14 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd dist-release
+          ls -la
           sha256sum VK-Archive_* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload GitHub Release assets
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ needs.prepare.outputs.release_tag }}
           files: |
             dist-release/VK-Archive_*
             dist-release/SHA256SUMS.txt

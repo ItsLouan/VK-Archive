@@ -391,7 +391,11 @@ impl Database {
         })
     }
 
-    pub fn find_sha256_duplicates(&self, limit: i64) -> Result<DuplicatesReportDto, AppError> {
+    pub fn find_sha256_duplicates(
+        &self,
+        archive_root: Option<&std::path::Path>,
+        limit: i64,
+    ) -> Result<DuplicatesReportDto, AppError> {
         let max_groups = limit.clamp(1, 1000) as usize;
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -421,6 +425,20 @@ impl Database {
                     LEFT JOIN albums al ON al.owner_id = ap.owner_id AND al.album_id = ap.album_id
                     WHERE ap.sha256 IS NOT NULL AND ap.sha256 != ''
                       AND ap.local_path IS NOT NULL AND ap.download_status = 'downloaded'
+                    UNION ALL
+                    SELECT wa.sha256 AS sha256,
+                           'wall' AS source_kind,
+                           wa.id AS item_id,
+                           wp.owner_id AS owner_or_peer_id,
+                           COALESCE(ws.title, CASE WHEN wp.source_kind = 'fave' THEN 'Закладки' ELSE 'Стена ' || wp.owner_id END) AS container_title,
+                           wa.local_path AS local_path,
+                           COALESCE(wa.size_bytes, 0) AS size_bytes,
+                           wp.date AS item_date
+                    FROM wall_attachments wa
+                    INNER JOIN wall_posts wp ON wp.id = wa.wall_post_id
+                    LEFT JOIN wall_sources ws ON ws.source_kind = wp.source_kind AND ws.owner_id = wp.owner_id
+                    WHERE wa.sha256 IS NOT NULL AND wa.sha256 != ''
+                      AND wa.local_path IS NOT NULL AND wa.download_status = 'downloaded'
                 ),
                 dup_hashes AS (
                     SELECT sha256
@@ -470,18 +488,37 @@ impl Database {
             let mut groups: Vec<DuplicateGroupDto> = by_hash
                 .into_iter()
                 .filter_map(|(sha256, items)| {
-                    if items.len() < 2 {
+                    let filtered: Vec<DuplicateItemDto> = if let Some(root) = archive_root {
+                        let mut distinct_files: Vec<(std::path::PathBuf, DuplicateItemDto)> =
+                            Vec::new();
+                        for item in items {
+                            let full = root.join(&item.local_path);
+                            if !full.exists() {
+                                continue;
+                            }
+                            let already_linked = distinct_files.iter().any(|(existing, _)| {
+                                same_file::is_same_file(existing, &full).unwrap_or(false)
+                            });
+                            if !already_linked {
+                                distinct_files.push((full, item));
+                            }
+                        }
+                        distinct_files.into_iter().map(|(_, i)| i).collect()
+                    } else {
+                        items
+                    };
+                    if filtered.len() < 2 {
                         return None;
                     }
-                    let size_bytes = items.iter().map(|i| i.size_bytes).max().unwrap_or(0);
-                    let count = items.len();
+                    let size_bytes = filtered.iter().map(|i| i.size_bytes).max().unwrap_or(0);
+                    let count = filtered.len();
                     let wasted_bytes = size_bytes.saturating_mul((count - 1) as i64);
                     Some(DuplicateGroupDto {
                         sha256,
                         size_bytes,
                         count,
                         wasted_bytes,
-                        items,
+                        items: filtered,
                     })
                 })
                 .collect();
@@ -683,7 +720,7 @@ mod tests {
         )
         .unwrap();
 
-        let report = db.find_sha256_duplicates(100).unwrap();
+        let report = db.find_sha256_duplicates(None, 100).unwrap();
         assert_eq!(report.total_groups, 1);
         assert_eq!(report.total_duplicate_files, 1);
         assert_eq!(report.total_wasted_bytes, 250_000);

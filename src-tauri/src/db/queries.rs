@@ -118,6 +118,16 @@ pub struct MessageDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MessageContextDto {
+    pub peer_id: i64,
+    pub target_message_id: i64,
+    pub messages: Vec<MessageDto>,
+    pub has_older: bool,
+    pub has_newer: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PendingDownloadItem {
     pub attachment_id: i64,
     pub message_id: i64,
@@ -188,6 +198,15 @@ pub struct VoiceFilter {
     pub query: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceTranscribeTarget {
+    pub attachment_id: i64,
+    pub message_id: i64,
+    pub peer_id: i64,
+    pub local_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -335,7 +354,7 @@ impl Database {
                 )?;
 
                 tx.execute(
-                    "DELETE FROM search_index WHERE message_id = ?1",
+                    "DELETE FROM search_index WHERE message_id = ?1 AND source_kind = 'message'",
                     params![message_id],
                 )?;
                 if !msg.body.trim().is_empty() {
@@ -385,16 +404,6 @@ impl Database {
                         ],
                     )?;
 
-                    if let Some(transcript) = att.transcript.as_deref() {
-                        if !transcript.trim().is_empty() {
-                            tx.execute(
-                                "INSERT INTO search_index (message_id, peer_id, source_kind, content)
-                                 VALUES (?1, ?2, 'transcript', ?3)",
-                                params![message_id, msg.peer_id, transcript],
-                            )?;
-                        }
-                    }
-
                     if att.url.is_some() || (att.att_type == "video" && att.download_status == "pending") {
                         let row: Option<(i64, String, Option<String>)> = tx
                             .query_row(
@@ -424,6 +433,29 @@ impl Database {
                                 });
                             }
                         }
+                    }
+                }
+
+                // Re-index all non-empty transcripts stored in DB for this message (preserves local_whisper transcripts across re-syncs)
+                tx.execute(
+                    "DELETE FROM search_index WHERE message_id = ?1 AND source_kind = 'transcript'",
+                    params![message_id],
+                )?;
+                {
+                    let mut tr_stmt = tx.prepare(
+                        "SELECT transcript FROM attachments
+                         WHERE message_id = ?1 AND transcript IS NOT NULL AND TRIM(transcript) != ''",
+                    )?;
+                    let transcripts: Vec<String> = tr_stmt
+                        .query_map(params![message_id], |r| r.get::<_, String>(0))?
+                        .filter_map(Result::ok)
+                        .collect();
+                    for tr in transcripts {
+                        tx.execute(
+                            "INSERT INTO search_index (message_id, peer_id, source_kind, content)
+                             VALUES (?1, ?2, 'transcript', ?3)",
+                            params![message_id, msg.peer_id, tr],
+                        )?;
                     }
                 }
             }
@@ -675,68 +707,153 @@ impl Database {
         limit: i64,
         offset: i64,
         att_type_filter: Option<&str>,
+        date_from: Option<i64>,
+        date_to: Option<i64>,
     ) -> Result<Vec<MessageDto>, AppError> {
         let limit = limit.clamp(1, 500);
         let offset = offset.max(0);
 
         self.with_conn(|conn| {
-            let sql = if att_type_filter.is_some() {
-                "SELECT DISTINCT m.id, m.peer_id, m.vk_message_id, m.cmid, m.from_id,
-                        COALESCE(NULLIF(TRIM(u.first_name || ' ' || u.last_name), ''), 'id' || m.from_id),
-                        m.date, m.body, m.reply_to_vk_id, m.fwd_json, m.is_outgoing, m.source
-                 FROM messages m
-                 LEFT JOIN users u ON u.id = m.from_id
-                 INNER JOIN attachments a ON a.message_id = m.id AND a.att_type = ?2
-                 WHERE m.peer_id = ?1
-                 ORDER BY m.date DESC, m.vk_message_id DESC
-                 LIMIT ?3 OFFSET ?4"
-            } else {
+            let mut sql = String::from(
                 "SELECT m.id, m.peer_id, m.vk_message_id, m.cmid, m.from_id,
                         COALESCE(NULLIF(TRIM(u.first_name || ' ' || u.last_name), ''), 'id' || m.from_id),
                         m.date, m.body, m.reply_to_vk_id, m.fwd_json, m.is_outgoing, m.source
                  FROM messages m
                  LEFT JOIN users u ON u.id = m.from_id
-                 WHERE m.peer_id = ?1
-                 ORDER BY m.date DESC, m.vk_message_id DESC
-                 LIMIT ?2 OFFSET ?3"
-            };
+                 WHERE m.peer_id = ?1",
+            );
+            let mut bind: Vec<Value> = vec![Value::Integer(peer_id)];
+
+            if let Some(att_type) = att_type_filter {
+                if !att_type.is_empty() && att_type != "all" {
+                    bind.push(Value::Text(att_type.to_string()));
+                    sql.push_str(&format!(
+                        " AND EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id AND a.att_type = ?{})",
+                        bind.len()
+                    ));
+                }
+            }
+            if let Some(df) = date_from {
+                bind.push(Value::Integer(df));
+                sql.push_str(&format!(" AND m.date >= ?{}", bind.len()));
+            }
+            if let Some(dt) = date_to {
+                bind.push(Value::Integer(dt));
+                sql.push_str(&format!(" AND m.date <= ?{}", bind.len()));
+            }
+
+            bind.push(Value::Integer(limit));
+            let limit_idx = bind.len();
+            bind.push(Value::Integer(offset));
+            let offset_idx = bind.len();
+            sql.push_str(&format!(
+                " ORDER BY m.date DESC, m.vk_message_id DESC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+            ));
 
             let mut msgs: Vec<MessageDto> = Vec::new();
             {
-                let mut stmt = conn.prepare(sql)?;
-                let mapper = |r: &rusqlite::Row| -> rusqlite::Result<MessageDto> {
-                    Ok(MessageDto {
-                        id: r.get(0)?,
-                        peer_id: r.get(1)?,
-                        vk_message_id: r.get(2)?,
-                        cmid: r.get(3)?,
-                        from_id: r.get(4)?,
-                        sender_name: r.get(5)?,
-                        date: r.get(6)?,
-                        body: r.get(7)?,
-                        reply_to_vk_id: r.get(8)?,
-                        fwd_json: r.get(9)?,
-                        is_outgoing: r.get::<_, i64>(10)? != 0,
-                        source: r.get(11)?,
-                        attachments: Vec::new(),
-                    })
-                };
-
-                if let Some(att_type) = att_type_filter {
-                    let rows = stmt.query_map(params![peer_id, att_type, limit, offset], mapper)?;
-                    for row in rows {
-                        msgs.push(row?);
-                    }
-                } else {
-                    let rows = stmt.query_map(params![peer_id, limit, offset], mapper)?;
-                    for row in rows {
-                        msgs.push(row?);
-                    }
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(bind), map_message_row)?;
+                for row in rows {
+                    msgs.push(row?);
                 }
             }
 
             attach_attachments(conn, &mut msgs)?;
             Ok(msgs)
+        })
+    }
+
+    pub fn get_message_context(
+        &self,
+        peer_id: i64,
+        message_id: i64,
+        before: i64,
+        after: i64,
+    ) -> Result<MessageContextDto, AppError> {
+        let before = before.clamp(1, 200);
+        let after = after.clamp(1, 200);
+
+        self.with_conn(|conn| {
+            let target: MessageDto = conn
+                .query_row(
+                    "SELECT m.id, m.peer_id, m.vk_message_id, m.cmid, m.from_id,
+                            COALESCE(NULLIF(TRIM(u.first_name || ' ' || u.last_name), ''), 'id' || m.from_id),
+                            m.date, m.body, m.reply_to_vk_id, m.fwd_json, m.is_outgoing, m.source
+                     FROM messages m
+                     LEFT JOIN users u ON u.id = m.from_id
+                     WHERE m.peer_id = ?1 AND m.id = ?2",
+                    params![peer_id, message_id],
+                    map_message_row,
+                )
+                .map_err(|_| AppError::Other("Сообщение не найдено в архиве".into()))?;
+
+            let target_date = target.date;
+            let target_vk_id = target.vk_message_id;
+
+            let mut newer = Vec::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT m.id, m.peer_id, m.vk_message_id, m.cmid, m.from_id,
+                            COALESCE(NULLIF(TRIM(u.first_name || ' ' || u.last_name), ''), 'id' || m.from_id),
+                            m.date, m.body, m.reply_to_vk_id, m.fwd_json, m.is_outgoing, m.source
+                     FROM messages m
+                     LEFT JOIN users u ON u.id = m.from_id
+                     WHERE m.peer_id = ?1
+                       AND (m.date > ?2 OR (m.date = ?2 AND m.vk_message_id > ?3))
+                     ORDER BY m.date ASC, m.vk_message_id ASC
+                     LIMIT ?4",
+                )?;
+                let rows = stmt.query_map(
+                    params![peer_id, target_date, target_vk_id, after + 1],
+                    map_message_row,
+                )?;
+                for r in rows {
+                    newer.push(r?);
+                }
+            }
+            let has_newer = (newer.len() as i64) > after;
+            newer.truncate(after as usize);
+            newer.reverse(); // DESC order (newest first)
+
+            let mut older = Vec::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT m.id, m.peer_id, m.vk_message_id, m.cmid, m.from_id,
+                            COALESCE(NULLIF(TRIM(u.first_name || ' ' || u.last_name), ''), 'id' || m.from_id),
+                            m.date, m.body, m.reply_to_vk_id, m.fwd_json, m.is_outgoing, m.source
+                     FROM messages m
+                     LEFT JOIN users u ON u.id = m.from_id
+                     WHERE m.peer_id = ?1
+                       AND (m.date < ?2 OR (m.date = ?2 AND m.vk_message_id < ?3))
+                     ORDER BY m.date DESC, m.vk_message_id DESC
+                     LIMIT ?4",
+                )?;
+                let rows = stmt.query_map(
+                    params![peer_id, target_date, target_vk_id, before + 1],
+                    map_message_row,
+                )?;
+                for r in rows {
+                    older.push(r?);
+                }
+            }
+            let has_older = (older.len() as i64) > before;
+            older.truncate(before as usize);
+
+            let mut combined = Vec::with_capacity(newer.len() + 1 + older.len());
+            combined.extend(newer);
+            combined.push(target);
+            combined.extend(older);
+
+            attach_attachments(conn, &mut combined)?;
+
+            Ok(MessageContextDto {
+                peer_id,
+                target_message_id: message_id,
+                messages: combined,
+                has_older,
+                has_newer,
+            })
         })
     }
 
@@ -834,6 +951,105 @@ impl Database {
 
         self.with_conn(|conn| {
             list_voice_messages_conn(conn, filter, limit, offset)
+        })
+    }
+
+    pub fn list_untranscribed_voice_targets(
+        &self,
+        peer_id: Option<i64>,
+        attachment_ids: Option<&[i64]>,
+    ) -> Result<Vec<VoiceTranscribeTarget>, AppError> {
+        self.with_conn(|conn| {
+            let mut sql = String::from(
+                "SELECT a.id, a.message_id, a.peer_id, a.local_path
+                 FROM attachments a
+                 INNER JOIN messages m ON m.id = a.message_id
+                 WHERE a.att_type = 'audio_message'
+                   AND a.download_status = 'downloaded'
+                   AND a.local_path IS NOT NULL
+                   AND a.local_path != ''",
+            );
+            let mut bind: Vec<Value> = Vec::new();
+
+            if let Some(ids) = attachment_ids.filter(|s| !s.is_empty()) {
+                let capped = &ids[..ids.len().min(2000)];
+                let start = bind.len() + 1;
+                let ph = (0..capped.len())
+                    .map(|i| format!("?{}", start + i))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                for &id in capped {
+                    bind.push(Value::Integer(id));
+                }
+                sql.push_str(&format!(" AND a.id IN ({ph})"));
+            } else {
+                sql.push_str(" AND (a.transcript IS NULL OR TRIM(a.transcript) = '')");
+                if let Some(pid) = peer_id {
+                    bind.push(Value::Integer(pid));
+                    sql.push_str(&format!(" AND a.peer_id = ?{}", bind.len()));
+                }
+            }
+
+            sql.push_str(" ORDER BY m.date DESC, a.id DESC LIMIT 2000");
+
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(bind), |r| {
+                Ok(VoiceTranscribeTarget {
+                    attachment_id: r.get(0)?,
+                    message_id: r.get(1)?,
+                    peer_id: r.get(2)?,
+                    local_path: r.get(3)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn save_local_voice_transcript(
+        &self,
+        attachment_id: i64,
+        transcript: &str,
+    ) -> Result<(), AppError> {
+        let cleaned = transcript.trim();
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let (message_id, peer_id): (i64, i64) = tx.query_row(
+                "SELECT message_id, peer_id FROM attachments WHERE id = ?1",
+                params![attachment_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            tx.execute(
+                "UPDATE attachments
+                 SET transcript = ?2, transcript_state = 'local_whisper'
+                 WHERE id = ?1",
+                params![attachment_id, cleaned],
+            )?;
+            tx.execute(
+                "DELETE FROM search_index WHERE message_id = ?1 AND source_kind = 'transcript'",
+                params![message_id],
+            )?;
+            let mut tr_stmt = tx.prepare(
+                "SELECT transcript FROM attachments
+                 WHERE message_id = ?1 AND transcript IS NOT NULL AND TRIM(transcript) != ''",
+            )?;
+            let transcripts: Vec<String> = tr_stmt
+                .query_map(params![message_id], |r| r.get::<_, String>(0))?
+                .filter_map(Result::ok)
+                .collect();
+            drop(tr_stmt);
+            for tr in transcripts {
+                tx.execute(
+                    "INSERT INTO search_index (message_id, peer_id, source_kind, content)
+                     VALUES (?1, ?2, 'transcript', ?3)",
+                    params![message_id, peer_id, tr],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
         })
     }
 
@@ -1233,6 +1449,24 @@ fn attach_attachments(conn: &Connection, msgs: &mut [MessageDto]) -> Result<(), 
     Ok(())
 }
 
+fn map_message_row(r: &rusqlite::Row) -> rusqlite::Result<MessageDto> {
+    Ok(MessageDto {
+        id: r.get(0)?,
+        peer_id: r.get(1)?,
+        vk_message_id: r.get(2)?,
+        cmid: r.get(3)?,
+        from_id: r.get(4)?,
+        sender_name: r.get(5)?,
+        date: r.get(6)?,
+        body: r.get(7)?,
+        reply_to_vk_id: r.get(8)?,
+        fwd_json: r.get(9)?,
+        is_outgoing: r.get::<_, i64>(10)? != 0,
+        source: r.get(11)?,
+        attachments: Vec::new(),
+    })
+}
+
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1328,7 +1562,7 @@ mod tests {
         db.upsert_messages_batch(&batch).unwrap();
         // Re-upsert must NOT duplicate NULL-id link attachments
         db.upsert_messages_batch(&batch).unwrap();
-        let msgs = db.get_messages(100, 10, 0, None).unwrap();
+        let msgs = db.get_messages(100, 10, 0, None, None, None).unwrap();
         assert_eq!(msgs[1].attachments.len(), 1);
 
         // Punctuation-only query must safely return empty instead of SQL syntax error
@@ -1416,5 +1650,196 @@ mod tests {
         let res_d = db.export_dialog(200, "html", &html_path).unwrap();
         assert_eq!(res_d.items_exported, 1);
         assert!(fs::read_to_string(html_path).unwrap().contains("Привет текстовый"));
+    }
+
+    #[test]
+    fn filters_messages_by_date_and_loads_message_context() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_peer(&PeerRecord {
+            peer_id: 300,
+            peer_type: "user".into(),
+            title: "Bob".into(),
+            photo_url: None,
+            last_synced_at: None,
+            message_count: 0,
+            updated_at: 1_700_000_000,
+        })
+        .unwrap();
+
+        let batch: Vec<MessageInput> = (1..=5)
+            .map(|i| MessageInput {
+                peer_id: 300,
+                vk_message_id: i,
+                cmid: Some(i),
+                from_id: 300,
+                date: 1_700_000_000 + i * 86_400,
+                body: format!("Сообщение номер {i}"),
+                reply_to_vk_id: None,
+                fwd_json: None,
+                is_outgoing: false,
+                source: "api".into(),
+                attachments: vec![],
+            })
+            .collect();
+        db.upsert_messages_batch(&batch).unwrap();
+
+        // Filter to days 2..=4
+        let filtered = db
+            .get_messages(
+                300,
+                50,
+                0,
+                None,
+                Some(1_700_000_000 + 2 * 86_400),
+                Some(1_700_000_000 + 4 * 86_400),
+            )
+            .unwrap();
+        assert_eq!(filtered.len(), 3);
+        assert_eq!(filtered[0].vk_message_id, 4);
+        assert_eq!(filtered[2].vk_message_id, 2);
+
+        // Context around message #3 with 1 before and 1 after
+        let target_id = filtered[1].id;
+        let ctx = db.get_message_context(300, target_id, 1, 1).unwrap();
+        assert_eq!(ctx.target_message_id, target_id);
+        assert_eq!(ctx.messages.len(), 3);
+        assert_eq!(ctx.messages[0].vk_message_id, 4);
+        assert_eq!(ctx.messages[1].vk_message_id, 3);
+        assert_eq!(ctx.messages[2].vk_message_id, 2);
+        assert!(ctx.has_older);
+        assert!(ctx.has_newer);
+    }
+
+    #[test]
+    fn saves_local_whisper_transcript_and_indexes_it_in_fts5() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_peer(&PeerRecord {
+            peer_id: 400,
+            peer_type: "user".into(),
+            title: "Charlie".into(),
+            photo_url: None,
+            last_synced_at: None,
+            message_count: 0,
+            updated_at: 1_700_000_000,
+        })
+        .unwrap();
+        let pending = db
+            .upsert_messages_batch(&[MessageInput {
+                peer_id: 400,
+                vk_message_id: 77,
+                cmid: Some(1),
+                from_id: 400,
+                date: 1_700_000_900,
+                body: "".into(),
+                reply_to_vk_id: None,
+                fwd_json: None,
+                is_outgoing: false,
+                source: "api".into(),
+                attachments: vec![AttachmentInput {
+                    att_type: "audio_message".into(),
+                    vk_owner_id: Some(400),
+                    vk_media_id: Some(88),
+                    vk_access_key: None,
+                    date: Some(1_700_000_900),
+                    title: None,
+                    ext: Some("mp3".into()),
+                    mime_type: Some("audio/mpeg".into()),
+                    url: Some("https://psv4.vkuseraudio.net/v.mp3".into()),
+                    width: None,
+                    height: None,
+                    duration_sec: Some(9),
+                    waveform_json: None,
+                    transcript: None,
+                    transcript_state: None,
+                    metadata_json: None,
+                    download_status: "pending".into(),
+                }],
+            }])
+            .unwrap();
+        let att_id = pending[0].attachment_id;
+        db.mark_attachment_downloaded(
+            att_id,
+            "media/peer_400/voice/1_voice.mp3",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            4096,
+            Some("mp3"),
+            Some("audio/mpeg"),
+        )
+        .unwrap();
+
+        let targets = db.list_untranscribed_voice_targets(Some(400), None).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].attachment_id, att_id);
+
+        db.save_local_voice_transcript(att_id, "Встречаемся завтра возле метро")
+            .unwrap();
+
+        let after_targets = db.list_untranscribed_voice_targets(Some(400), None).unwrap();
+        assert!(after_targets.is_empty());
+
+        let hits = db
+            .search_fts(&SearchQuery {
+                query: "метро".into(),
+                peer_id: Some(400),
+                from_id: None,
+                date_from: None,
+                date_to: None,
+                source_kind: Some("transcript".into()),
+                att_type: None,
+                limit: Some(10),
+                offset: None,
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source_kind, "transcript");
+
+        // Re-syncing the same message with transcript=None from VK must preserve local_whisper in FTS5
+        db.upsert_messages_batch(&[MessageInput {
+            peer_id: 400,
+            vk_message_id: 77,
+            cmid: Some(1),
+            from_id: 400,
+            date: 1_700_000_900,
+            body: "".into(),
+            reply_to_vk_id: None,
+            fwd_json: None,
+            is_outgoing: false,
+            source: "api".into(),
+            attachments: vec![AttachmentInput {
+                att_type: "audio_message".into(),
+                vk_owner_id: Some(400),
+                vk_media_id: Some(88),
+                vk_access_key: None,
+                date: Some(1_700_000_900),
+                title: None,
+                ext: Some("mp3".into()),
+                mime_type: Some("audio/mpeg".into()),
+                url: Some("https://psv4.vkuseraudio.net/v.mp3".into()),
+                width: None,
+                height: None,
+                duration_sec: Some(9),
+                waveform_json: None,
+                transcript: None,
+                transcript_state: None,
+                metadata_json: None,
+                download_status: "pending".into(),
+            }],
+        }])
+        .unwrap();
+
+        let hits_after = db
+            .search_fts(&SearchQuery {
+                query: "метро".into(),
+                peer_id: Some(400),
+                from_id: None,
+                date_from: None,
+                date_to: None,
+                source_kind: Some("transcript".into()),
+                att_type: None,
+                limit: Some(10),
+                offset: None,
+            })
+            .unwrap();
+        assert_eq!(hits_after.len(), 1);
     }
 }

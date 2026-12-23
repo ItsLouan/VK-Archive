@@ -1,12 +1,14 @@
 use crate::auth::AuthManager;
 use crate::db::albums::{AlbumPhotoInput, PendingAlbumPhoto};
 use crate::db::queries::{PendingDownloadItem, SyncCheckpoint};
+use crate::db::wall::{PendingWallAttachment, WallAttachmentInput, WallPostInput};
 use crate::db::Database;
 use crate::error::{redact_sensitive, AppError};
 use crate::settings::AppSettings;
 use crate::sync::downloader::{
     build_download_client, download_album_cover_image, download_album_photo_atomic,
-    download_attachment_atomic, download_preview_image, validate_download_url,
+    download_attachment_atomic, download_preview_image, download_wall_attachment_atomic,
+    validate_download_url,
 };
 use crate::sync::heic_conv::{convert_heic_to_jpg_atomic, is_heic_file};
 use crate::vk::client::{
@@ -109,6 +111,23 @@ pub struct StartAlbumSyncRequest {
     pub albums: Vec<AlbumSyncTarget>,
     #[serde(default)]
     pub full_rescan: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartWallSyncRequest {
+    /// "wall" or "fave"
+    pub mode: String,
+    pub owner_input: Option<String>,
+    #[serde(default = "default_true_sync")]
+    pub download_media: bool,
+    pub max_posts: Option<i64>,
+    #[serde(default)]
+    pub full_rescan: bool,
+}
+
+fn default_true_sync() -> bool {
+    true
 }
 
 type PendingCaptchaSlot = Arc<Mutex<Option<(String, oneshot::Sender<Option<String>>)>>>;
@@ -1626,6 +1645,993 @@ impl SyncEngine {
         }
         Ok(())
     }
+
+    pub async fn start_repair_missing(
+        &self,
+        app: AppHandle,
+        db: Database,
+        settings: AppSettings,
+        items: Vec<crate::db::integrity::IntegrityRepairItem>,
+    ) -> Result<(), AppError> {
+        if items.is_empty() {
+            return Err(AppError::Other("Выберите хотя бы один файл для докачки".into()));
+        }
+        let dialog_ids: Vec<i64> = items
+            .iter()
+            .filter(|i| i.source_kind == "dialog")
+            .map(|i| i.record_id)
+            .collect();
+        let album_ids: Vec<i64> = items
+            .iter()
+            .filter(|i| i.source_kind == "album")
+            .map(|i| i.record_id)
+            .collect();
+        let wall_ids: Vec<i64> = items
+            .iter()
+            .filter(|i| i.source_kind == "wall")
+            .map(|i| i.record_id)
+            .collect();
+
+        // Acquire lock BEFORE touching DB or starting any repair so concurrent sync cannot corrupt state
+        let mut guard = self.inner.lock().await;
+        if guard.is_some() {
+            return Err(AppError::Other("Другая загрузка уже выполняется".into()));
+        }
+
+        // Read tasks without wiping local_path ahead of time; only update DB once download succeeds
+        let dialog_tasks: Vec<PendingDownloadItem> = db
+            .get_dialog_download_items_by_ids(&dialog_ids)?
+            .into_iter()
+            .filter(|i| i.url.as_deref().is_some_and(|u| !u.is_empty()))
+            .collect();
+        let album_tasks: Vec<PendingAlbumPhoto> = db
+            .get_album_photo_items_by_ids(&album_ids)?
+            .into_iter()
+            .filter(|i| i.url.as_deref().is_some_and(|u| !u.is_empty()))
+            .collect();
+        let wall_tasks: Vec<PendingWallAttachment> = db
+            .get_wall_attachment_items_by_ids(&wall_ids)?
+            .into_iter()
+            .filter(|i| i.url.as_deref().is_some_and(|u| !u.is_empty()))
+            .collect();
+        let total_tasks = dialog_tasks.len() + album_tasks.len() + wall_tasks.len();
+        if total_tasks == 0 {
+            return Err(AppError::Other(
+                "У выбранных записей нет сохранённых ссылок для прямой докачки — выполните досинхронизацию соответствующего чата или альбома".into(),
+            ));
+        }
+
+        {
+            let cancel = CancellationToken::new();
+            let (pause_tx, pause_rx) = watch::channel(false);
+            *guard = Some(RunningJob {
+                cancel: cancel.clone(),
+                pause_tx,
+            });
+
+            {
+                let mut snap = self.last_snapshot.lock().await;
+                *snap = SyncProgressEvent::idle();
+                snap.mode = "repair".into();
+                snap.state = "running".into();
+                snap.files_queued = total_tasks as i64;
+                let _ = app.emit("sync:progress", snap.clone());
+            }
+
+            let engine_ref = self.clone();
+            tokio::spawn(async move {
+                let res = engine_ref
+                    .run_repair_pipeline(
+                        &app,
+                        &db,
+                        &settings,
+                        dialog_tasks,
+                        album_tasks,
+                        wall_tasks,
+                        cancel.clone(),
+                        pause_rx,
+                    )
+                    .await;
+
+                let final_state = match &res {
+                    Ok(()) => {
+                        if cancel.is_cancelled() {
+                            "stopped"
+                        } else {
+                            "completed"
+                        }
+                    }
+                    Err(AppError::Cancelled) => {
+                        emit_log(&app, "info", "Восстановление файлов остановлено.");
+                        "stopped"
+                    }
+                    Err(err) => {
+                        emit_log(&app, "error", &err.to_string());
+                        "error"
+                    }
+                };
+
+                let mut guard = engine_ref.inner.lock().await;
+                *guard = None;
+                let mut snap = engine_ref.last_snapshot.lock().await;
+                snap.state = final_state.into();
+                snap.eta_seconds = None;
+                let _ = app.emit("sync:progress", snap.clone());
+            });
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_repair_pipeline(
+        &self,
+        app: &AppHandle,
+        db: &Database,
+        settings: &AppSettings,
+        dialog_tasks: Vec<PendingDownloadItem>,
+        album_tasks: Vec<PendingAlbumPhoto>,
+        wall_tasks: Vec<PendingWallAttachment>,
+        cancel: CancellationToken,
+        mut pause_rx: watch::Receiver<bool>,
+    ) -> Result<(), AppError> {
+        let dl_client = build_download_client()?;
+        let max_bytes = settings.max_file_size_mb * 1024 * 1024;
+        let total = (dialog_tasks.len() + album_tasks.len() + wall_tasks.len()) as i64;
+        let mut downloaded = 0i64;
+        let skipped = 0i64;
+        let mut failed = 0i64;
+        let mut bytes_total = 0u64;
+
+        emit_log(
+            app,
+            "info",
+            &format!("Запущена докачка {total} отсутствующих файлов."),
+        );
+
+        for item in dialog_tasks {
+            if cancel.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+            wait_while_paused(&mut pause_rx, &cancel).await;
+            if cancel.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+
+            if item.url.is_none() {
+                let _ = db.mark_attachment_failed(
+                    item.attachment_id,
+                    "Нет сохранённой ссылки — запустите досинхронизацию диалога",
+                );
+                failed += 1;
+            } else {
+                match download_attachment_atomic(
+                    &dl_client,
+                    &settings.archive_root,
+                    &item,
+                    max_bytes,
+                    &cancel,
+                )
+                .await
+                {
+                    Ok(dl) => {
+                        bytes_total = bytes_total.saturating_add(dl.size_bytes.max(0) as u64);
+                        let _ = db.mark_attachment_downloaded(
+                            item.attachment_id,
+                            &dl.relative_path,
+                            &dl.sha256,
+                            dl.size_bytes,
+                            Some(dl.ext.as_str()),
+                            dl.mime_type.as_deref(),
+                        );
+                        downloaded += 1;
+                    }
+                    Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+                    Err(e) => {
+                        let _ = db.mark_attachment_failed(item.attachment_id, &e.to_string());
+                        failed += 1;
+                    }
+                }
+            }
+
+            let mut snap = self.last_snapshot.lock().await;
+            snap.mode = "repair".into();
+            snap.state = "running".into();
+            snap.files_queued = total;
+            snap.files_downloaded = downloaded;
+            snap.files_skipped = skipped;
+            snap.files_failed = failed;
+            snap.bytes_downloaded = bytes_total;
+            let _ = app.emit("sync:progress", snap.clone());
+        }
+
+        for photo in album_tasks {
+            if cancel.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+            wait_while_paused(&mut pause_rx, &cancel).await;
+            if cancel.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+
+            if photo.url.is_none() {
+                let _ = db.mark_album_photo_failed(
+                    photo.id,
+                    "Нет сохранённой ссылки — запустите досинхронизацию альбома",
+                );
+                failed += 1;
+            } else {
+                match download_album_photo_atomic(
+                    &dl_client,
+                    &settings.archive_root,
+                    &photo,
+                    max_bytes,
+                    &cancel,
+                )
+                .await
+                {
+                    Ok(dl) => {
+                        bytes_total = bytes_total.saturating_add(dl.size_bytes.max(0) as u64);
+                        let _ = db.mark_album_photo_downloaded(
+                            photo.id,
+                            &dl.relative_path,
+                            &dl.sha256,
+                            dl.size_bytes,
+                        );
+                        downloaded += 1;
+                    }
+                    Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+                    Err(e) => {
+                        let _ = db.mark_album_photo_failed(photo.id, &e.to_string());
+                        failed += 1;
+                    }
+                }
+            }
+
+            let mut snap = self.last_snapshot.lock().await;
+            snap.mode = "repair".into();
+            snap.state = "running".into();
+            snap.files_queued = total;
+            snap.files_downloaded = downloaded;
+            snap.files_skipped = skipped;
+            snap.files_failed = failed;
+            snap.bytes_downloaded = bytes_total;
+            let _ = app.emit("sync:progress", snap.clone());
+        }
+
+        for watt in wall_tasks {
+            if cancel.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+            wait_while_paused(&mut pause_rx, &cancel).await;
+            if cancel.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+            if watt.url.is_none() {
+                let _ = db.mark_wall_attachment_failed(
+                    watt.id,
+                    "Нет сохранённой ссылки — запустите досинхронизацию стены/закладок",
+                );
+                failed += 1;
+            } else {
+                match download_wall_attachment_atomic(
+                    &dl_client,
+                    &settings.archive_root,
+                    &watt,
+                    max_bytes,
+                    &cancel,
+                )
+                .await
+                {
+                    Ok(dl) => {
+                        bytes_total = bytes_total.saturating_add(dl.size_bytes.max(0) as u64);
+                        let _ = db.mark_wall_attachment_downloaded(
+                            watt.id,
+                            &dl.relative_path,
+                            &dl.sha256,
+                            dl.size_bytes,
+                            Some(dl.ext.as_str()),
+                        );
+                        downloaded += 1;
+                    }
+                    Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+                    Err(e) => {
+                        let _ = db.mark_wall_attachment_failed(watt.id, &e.to_string());
+                        failed += 1;
+                    }
+                }
+            }
+
+            let mut snap = self.last_snapshot.lock().await;
+            snap.mode = "repair".into();
+            snap.state = "running".into();
+            snap.files_queued = total;
+            snap.files_downloaded = downloaded;
+            snap.files_skipped = skipped;
+            snap.files_failed = failed;
+            snap.bytes_downloaded = bytes_total;
+            let _ = app.emit("sync:progress", snap.clone());
+        }
+
+        emit_log(
+            app,
+            "info",
+            &format!(
+                "Докачка завершена: загружено {downloaded}, пропущено {skipped}, ошибок {failed}."
+            ),
+        );
+        Ok(())
+    }
+
+    pub async fn start_wall(
+        &self,
+        app: AppHandle,
+        auth: AuthManager,
+        vk: VkApiClient,
+        db: Database,
+        settings: AppSettings,
+        req: StartWallSyncRequest,
+    ) -> Result<(), AppError> {
+        let mode = req.mode.trim().to_ascii_lowercase();
+        if mode != "wall" && mode != "fave" {
+            return Err(AppError::Other(
+                "Некорректный режим синхронизации (ожидается wall или fave)".into(),
+            ));
+        }
+        let token = auth.get_token().await?;
+
+        {
+            let mut guard = self.inner.lock().await;
+            if guard.is_some() {
+                return Err(AppError::Other("Другая загрузка уже выполняется".into()));
+            }
+            let cancel = CancellationToken::new();
+            let (pause_tx, pause_rx) = watch::channel(false);
+            *guard = Some(RunningJob {
+                cancel: cancel.clone(),
+                pause_tx,
+            });
+
+            {
+                let mut snap = self.last_snapshot.lock().await;
+                *snap = SyncProgressEvent::idle();
+                snap.mode = mode.clone();
+                snap.state = "running".into();
+                snap.peer_total = 1;
+                let _ = app.emit("sync:progress", snap.clone());
+            }
+
+            let engine_ref = self.clone();
+            tokio::spawn(async move {
+                let res = engine_ref
+                    .run_wall_pipeline(
+                        &app,
+                        &vk,
+                        &db,
+                        &settings,
+                        &token,
+                        mode,
+                        req,
+                        cancel.clone(),
+                        pause_rx,
+                    )
+                    .await;
+
+                let final_state = match &res {
+                    Ok(()) => {
+                        if cancel.is_cancelled() {
+                            "stopped"
+                        } else {
+                            "completed"
+                        }
+                    }
+                    Err(AppError::Cancelled) => {
+                        emit_log(&app, "info", "Загрузка стены/закладок остановлена.");
+                        "stopped"
+                    }
+                    Err(err) => {
+                        emit_log(&app, "error", &err.to_string());
+                        "error"
+                    }
+                };
+
+                let mut guard = engine_ref.inner.lock().await;
+                *guard = None;
+                let mut snap = engine_ref.last_snapshot.lock().await;
+                snap.state = final_state.into();
+                snap.eta_seconds = None;
+                let _ = app.emit("sync:progress", snap.clone());
+            });
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_wall_pipeline(
+        &self,
+        app: &AppHandle,
+        vk: &VkApiClient,
+        db: &Database,
+        settings: &AppSettings,
+        token: &str,
+        mode: String,
+        req: StartWallSyncRequest,
+        cancel: CancellationToken,
+        mut pause_rx: watch::Receiver<bool>,
+    ) -> Result<(), AppError> {
+        let (owner_id, source_title) = if mode == "fave" {
+            (0i64, "Закладки ВКонтакте".to_string())
+        } else {
+            vk.resolve_owner(token, req.owner_input.as_deref()).await?
+        };
+
+        db.upsert_wall_source(&mode, owner_id, &source_title, None, None)?;
+        emit_log(
+            app,
+            "info",
+            &format!(
+                "Начата архивация: {} ({})",
+                source_title,
+                if mode == "fave" { "закладки" } else { "стена" }
+            ),
+        );
+
+        let dl_client = build_download_client()?;
+        let max_bytes = settings.max_file_size_mb * 1024 * 1024;
+        let page_size = 100i64;
+        let max_posts = req.max_posts.unwrap_or(i64::MAX).max(1);
+
+        let mut offset = 0i64;
+        let mut total_posts = 0i64;
+        let mut files_queued = 0i64;
+        let mut files_downloaded = 0i64;
+        let mut files_failed = 0i64;
+        let mut bytes_downloaded = 0u64;
+
+        loop {
+            if cancel.is_cancelled() || total_posts >= max_posts {
+                break;
+            }
+            wait_while_paused(&mut pause_rx, &cancel).await;
+            if cancel.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+
+            let resp = {
+                let mut captcha_sol: Option<(String, String)> = None;
+                let mut attempts = 0u8;
+                loop {
+                    let cap_ref = captcha_sol
+                        .as_ref()
+                        .map(|(s, k)| (s.as_str(), k.as_str()));
+                    let call_res = if mode == "fave" {
+                        vk.get_fave_page_with_captcha(token, offset, page_size, cap_ref)
+                            .await
+                    } else {
+                        vk.get_wall_page_with_captcha(token, owner_id, offset, page_size, cap_ref)
+                            .await
+                    };
+                    match call_res {
+                        Ok(v) => break v,
+                        Err(AppError::VkApi {
+                            code: 14,
+                            captcha_sid: Some(sid),
+                            captcha_img: Some(img),
+                            ..
+                        }) if attempts < 3 => {
+                            attempts += 1;
+                            if let Some(key) =
+                                self.prompt_captcha(app, sid.clone(), img, &cancel).await?
+                            {
+                                captcha_sol = Some((sid, key));
+                                continue;
+                            } else {
+                                return Err(AppError::Cancelled);
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            };
+
+            let authors = build_author_name_map(&resp);
+            let items = resp
+                .get("items")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if items.is_empty() {
+                break;
+            }
+
+            let mut parsed_posts = Vec::new();
+            for item in &items {
+                if total_posts + (parsed_posts.len() as i64) >= max_posts {
+                    break;
+                }
+                let parsed = if mode == "fave" {
+                    parse_fave_item_value(item, &authors)
+                } else {
+                    parse_wall_post_value("wall", owner_id, item, &authors)
+                };
+                if let Some(p) = parsed {
+                    parsed_posts.push(p);
+                }
+            }
+
+            total_posts += parsed_posts.len() as i64;
+            let pending_atts = db.upsert_wall_posts_batch(&parsed_posts, req.full_rescan)?;
+            db.update_wall_source_stats(&mode, owner_id)?;
+
+            if req.download_media && !pending_atts.is_empty() {
+                files_queued += pending_atts.len() as i64;
+                for att in pending_atts {
+                    if cancel.is_cancelled() {
+                        return Err(AppError::Cancelled);
+                    }
+                    wait_while_paused(&mut pause_rx, &cancel).await;
+                    if cancel.is_cancelled() {
+                        return Err(AppError::Cancelled);
+                    }
+                    match download_wall_attachment_atomic(
+                        &dl_client,
+                        &settings.archive_root,
+                        &att,
+                        max_bytes,
+                        &cancel,
+                    )
+                    .await
+                    {
+                        Ok(dl) => {
+                            bytes_downloaded =
+                                bytes_downloaded.saturating_add(dl.size_bytes.max(0) as u64);
+                            let _ = db.mark_wall_attachment_downloaded(
+                                att.id,
+                                &dl.relative_path,
+                                &dl.sha256,
+                                dl.size_bytes,
+                                Some(dl.ext.as_str()),
+                            );
+                            files_downloaded += 1;
+                        }
+                        Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+                        Err(e) => {
+                            let _ = db.mark_wall_attachment_failed(att.id, &e.to_string());
+                            files_failed += 1;
+                        }
+                    }
+
+                    let mut snap = self.last_snapshot.lock().await;
+                    snap.mode = mode.clone();
+                    snap.state = "running".into();
+                    snap.current_peer_id = Some(owner_id);
+                    snap.current_peer_title = Some(source_title.clone());
+                    snap.peer_index = 1;
+                    snap.peer_total = 1;
+                    snap.messages_synced = total_posts;
+                    snap.files_queued = files_queued;
+                    snap.files_downloaded = files_downloaded;
+                    snap.files_failed = files_failed;
+                    snap.bytes_downloaded = bytes_downloaded;
+                    let _ = app.emit("sync:progress", snap.clone());
+                }
+            } else {
+                let mut snap = self.last_snapshot.lock().await;
+                snap.mode = mode.clone();
+                snap.state = "running".into();
+                snap.current_peer_id = Some(owner_id);
+                snap.current_peer_title = Some(source_title.clone());
+                snap.peer_index = 1;
+                snap.peer_total = 1;
+                snap.messages_synced = total_posts;
+                snap.files_queued = files_queued;
+                snap.files_downloaded = files_downloaded;
+                snap.files_failed = files_failed;
+                snap.bytes_downloaded = bytes_downloaded;
+                let _ = app.emit("sync:progress", snap.clone());
+            }
+
+            offset += items.len() as i64;
+            if (items.len() as i64) < page_size {
+                break;
+            }
+        }
+
+        db.update_wall_source_stats(&mode, owner_id)?;
+        emit_log(
+            app,
+            "info",
+            &format!(
+                "Завершено «{source_title}»: записей {total_posts}, скачано файлов {files_downloaded}, ошибок {files_failed}."
+            ),
+        );
+        Ok(())
+    }
+}
+
+fn build_author_name_map(resp: &Value) -> HashMap<i64, String> {
+    let mut map = HashMap::new();
+    if let Some(profiles) = resp.get("profiles").and_then(|v| v.as_array()) {
+        for p in profiles {
+            if let Some(id) = p.get("id").and_then(|v| v.as_i64()) {
+                let first = p.get("first_name").and_then(|v| v.as_str()).unwrap_or("");
+                let last = p.get("last_name").and_then(|v| v.as_str()).unwrap_or("");
+                let full = format!("{first} {last}").trim().to_string();
+                if !full.is_empty() {
+                    map.insert(id, full);
+                }
+            }
+        }
+    }
+    if let Some(groups) = resp.get("groups").and_then(|v| v.as_array()) {
+        for g in groups {
+            if let Some(id) = g.get("id").and_then(|v| v.as_i64()) {
+                if let Some(name) = g.get("name").and_then(|v| v.as_str()) {
+                    if !name.is_empty() {
+                        map.insert(-id, name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn extract_wall_attachments(atts: &[Value]) -> Vec<WallAttachmentInput> {
+    let mut out = Vec::new();
+    for (idx, att) in atts.iter().enumerate() {
+        let kind = att.get("type").and_then(|v| v.as_str()).unwrap_or("other");
+        match kind {
+            "photo" => {
+                if let Some(photo) = att.get("photo") {
+                    let pid = photo.get("id").and_then(|v| v.as_i64()).unwrap_or(idx as i64);
+                    let oid = photo.get("owner_id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let (url, w, h) = pick_best_photo(photo);
+                    let status = if url.is_some() { "pending" } else { "metadata_only" };
+                    out.push(WallAttachmentInput {
+                        att_key: format!("photo_{idx}_{oid}_{pid}"),
+                        att_type: "photo".into(),
+                        title: photo
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string()),
+                        ext: Some("jpg".into()),
+                        url,
+                        width: w,
+                        height: h,
+                        metadata_json: None,
+                        download_status: status.into(),
+                    });
+                }
+            }
+            "doc" => {
+                if let Some(doc) = att.get("doc") {
+                    let did = doc.get("id").and_then(|v| v.as_i64()).unwrap_or(idx as i64);
+                    let oid = doc.get("owner_id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let url = doc
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string());
+                    let title = doc
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let ext = doc
+                        .get("ext")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let status = if url.is_some() { "pending" } else { "metadata_only" };
+                    out.push(WallAttachmentInput {
+                        att_key: format!("doc_{idx}_{oid}_{did}"),
+                        att_type: "doc".into(),
+                        title,
+                        ext,
+                        url,
+                        width: None,
+                        height: None,
+                        metadata_json: None,
+                        download_status: status.into(),
+                    });
+                }
+            }
+            "link" => {
+                if let Some(link) = att.get("link") {
+                    let link_url = link
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let title = link
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    out.push(WallAttachmentInput {
+                        att_key: format!("link_{idx}"),
+                        att_type: "link".into(),
+                        title,
+                        ext: None,
+                        url: link_url,
+                        width: None,
+                        height: None,
+                        metadata_json: Some(link.to_string()),
+                        download_status: "metadata_only".into(),
+                    });
+                }
+            }
+            "video" => {
+                if let Some(video) = att.get("video") {
+                    let vid = video.get("id").and_then(|v| v.as_i64()).unwrap_or(idx as i64);
+                    let oid = video.get("owner_id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let title = video
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    out.push(WallAttachmentInput {
+                        att_key: format!("video_{idx}_{oid}_{vid}"),
+                        att_type: "video".into(),
+                        title,
+                        ext: None,
+                        url: Some(format!("https://vk.com/video{oid}_{vid}")),
+                        width: None,
+                        height: None,
+                        metadata_json: Some(video.to_string()),
+                        download_status: "metadata_only".into(),
+                    });
+                }
+            }
+            other => {
+                if let Some(inner) = att.get(other) {
+                    let title = inner
+                        .get("title")
+                        .or_else(|| inner.get("question"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    out.push(WallAttachmentInput {
+                        att_key: format!("{other}_{idx}"),
+                        att_type: other.to_string(),
+                        title,
+                        ext: None,
+                        url: None,
+                        width: None,
+                        height: None,
+                        metadata_json: Some(inner.to_string()),
+                        download_status: "metadata_only".into(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_wall_post_value(
+    source_kind: &str,
+    default_owner_id: i64,
+    item: &Value,
+    authors: &HashMap<i64, String>,
+) -> Option<WallPostInput> {
+    let post_id = item.get("id").and_then(|v| v.as_i64())?;
+    let owner_id = item
+        .get("owner_id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(default_owner_id);
+    let from_id = item
+        .get("from_id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(owner_id);
+    let author_name = authors
+        .get(&from_id)
+        .or_else(|| authors.get(&owner_id))
+        .cloned()
+        .unwrap_or_else(|| format!("id{from_id}"));
+    let date = item.get("date").and_then(|v| v.as_i64()).unwrap_or(0);
+    let text = item
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let likes_count = item
+        .pointer("/likes/count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let reposts_count = item
+        .pointer("/reposts/count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let comments_count = item
+        .pointer("/comments/count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let views_count = item
+        .pointer("/views/count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+
+    let mut atts = item
+        .get("attachments")
+        .and_then(|v| v.as_array())
+        .map(|a| extract_wall_attachments(a))
+        .unwrap_or_default();
+
+    let copy_history_json = item.get("copy_history").and_then(|ch| {
+        let arr = ch.as_array()?;
+        if arr.is_empty() {
+            return None;
+        }
+        // Also collect attachments from reposted posts so photos in reposts are saved
+        for (ri, repost) in arr.iter().enumerate() {
+            if let Some(ratts) = repost.get("attachments").and_then(|v| v.as_array()) {
+                for mut a in extract_wall_attachments(ratts) {
+                    a.att_key = format!("repost{ri}_{}", a.att_key);
+                    atts.push(a);
+                }
+            }
+        }
+        Some(ch.to_string())
+    });
+
+    Some(WallPostInput {
+        source_kind: source_kind.to_string(),
+        owner_id: if source_kind == "fave" { 0 } else { default_owner_id },
+        post_id,
+        from_id,
+        author_name,
+        date,
+        text,
+        url: Some(format!("https://vk.com/wall{owner_id}_{post_id}")),
+        item_type: "post".into(),
+        likes_count,
+        reposts_count,
+        comments_count,
+        views_count,
+        copy_history_json,
+        added_date: None,
+        attachments: atts,
+    })
+}
+
+fn deterministic_fave_id(key: &str) -> i64 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(key.as_bytes());
+    let raw = u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    (raw & 0x7FFF_FFFF_FFFF_FFFF) as i64
+}
+
+fn parse_fave_item_value(item: &Value, authors: &HashMap<i64, String>) -> Option<WallPostInput> {
+    let added_date = item.get("added_date").and_then(|v| v.as_i64());
+    let item_type = item
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("post")
+        .to_string();
+
+    if item_type == "post" {
+        if let Some(post) = item.get("post") {
+            let mut parsed = parse_wall_post_value("fave", 0, post, authors)?;
+            let real_owner = post.get("owner_id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let real_pid = post.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            parsed.post_id = deterministic_fave_id(&format!("post:{real_owner}:{real_pid}"));
+            parsed.added_date = added_date;
+            return Some(parsed);
+        }
+    }
+
+    if item_type == "link" {
+        if let Some(link) = item.get("link") {
+            let title = link
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Ссылка")
+                .to_string();
+            let desc = link
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let url = link
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let mut text = title.clone();
+            if !desc.is_empty() {
+                text.push('\n');
+                text.push_str(desc);
+            }
+            let synth_id = deterministic_fave_id(&format!(
+                "link:{}:{}",
+                url.as_deref().unwrap_or(""),
+                title
+            ));
+            let mut atts = Vec::new();
+            if let Some(photo) = link.get("photo") {
+                let (purl, w, h) = pick_best_photo(photo);
+                if purl.is_some() {
+                    atts.push(WallAttachmentInput {
+                        att_key: "link_photo_0".into(),
+                        att_type: "photo".into(),
+                        title: Some(title),
+                        ext: Some("jpg".into()),
+                        url: purl,
+                        width: w,
+                        height: h,
+                        metadata_json: None,
+                        download_status: "pending".into(),
+                    });
+                }
+            }
+            return Some(WallPostInput {
+                source_kind: "fave".into(),
+                owner_id: 0,
+                post_id: synth_id,
+                from_id: 0,
+                author_name: link
+                    .get("caption")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Закладка")
+                    .to_string(),
+                date: added_date.unwrap_or(0),
+                text,
+                url,
+                item_type: "link".into(),
+                likes_count: 0,
+                reposts_count: 0,
+                comments_count: 0,
+                views_count: 0,
+                copy_history_json: None,
+                added_date,
+                attachments: atts,
+            });
+        }
+    }
+
+    if let Some(inner) = item.get(&item_type) {
+        let oid = inner.get("owner_id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let iid = inner
+            .get("id")
+            .and_then(|v| v.as_i64())
+            .or(added_date)
+            .unwrap_or(0);
+        let title = inner
+            .get("title")
+            .or_else(|| inner.get("text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let url = inner
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let date = inner
+            .get("date")
+            .and_then(|v| v.as_i64())
+            .or(added_date)
+            .unwrap_or(0);
+        let author_name = authors
+            .get(&oid)
+            .cloned()
+            .unwrap_or_else(|| item_type.clone());
+        return Some(WallPostInput {
+            source_kind: "fave".into(),
+            owner_id: 0,
+            post_id: deterministic_fave_id(&format!("{item_type}:{oid}:{iid}")),
+            from_id: oid,
+            author_name,
+            date,
+            text: title,
+            url,
+            item_type,
+            likes_count: 0,
+            reposts_count: 0,
+            comments_count: 0,
+            views_count: 0,
+            copy_history_json: None,
+            added_date,
+            attachments: Vec::new(),
+        });
+    }
+
+    None
 }
 
 fn read_header_16(path: &Path) -> [u8; 16] {
